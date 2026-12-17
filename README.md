@@ -8,9 +8,10 @@
 
 ```
 readtogether/
-├─ server/                 Node.js 后端（Fastify + Socket.IO + node:sqlite）
+├─ server/                 Node.js 后端（Fastify + Socket.IO；Postgres/SQLite 双模）
 │  ├─ index.js             路由、实时同步、静态托管
-│  ├─ db.js                SQLite 表结构与查询封装
+│  ├─ db.js                Postgres（DATABASE_URL）或 node:sqlite 表结构与异步查询封装
+│  ├─ storage.js           U3/S3 对象存储或本地磁盘双模（书籍与封面）
 │  ├─ auth.js              scrypt 密码、Cookie 会话
 │  ├─ epubMeta.js          EPUB 元数据/封面解析
 │  └─ txt2epub.js          TXT → EPUB（识别"第X章/节/回/则…"自动分章）
@@ -98,15 +99,14 @@ users(含 avatar_color) / sessions / rooms(6 位邀请码，最多 2 人) / room
 - 用户名 + 密码，scrypt 加盐哈希，httpOnly Cookie 会话（30 天），不引入第三方登录。
 - 书房邀请码 6 位，最多两人；无公开书库、无公开注册入口以外的曝光面。
 
-## 部署到 Altare（下一步）
+## 线上部署（Altare App Hosting · Always Free）
 
-Altare App Hosting 通过 GitHub 仓库自动识别 Node.js：`npm install` → `npm run build` → `npm start`，监听 `process.env.PORT` 与 `0.0.0.0`（本项目已满足），健康检查路径为 `/health`。
-
-**注意**：当前 MVP 为本地演示，数据落在 `data/`（SQLite 文件 + 上传文件）。Altare App Hosting 的磁盘是临时文件系统，直接部署会在每次发布后丢失数据。正式部署前需要把存储层替换为：
-
-- **Postgres**（Altare 免费 1 个，256 MB / 1 GB）：替换 `server/db.js` 及 `q.all/get/run` 的 SQL 方言（占位符 `?` → `$1`，`INSERT … ON CONFLICT` 基本兼容，`node:sqlite` 的同步调用改为 async）。
-- **U3 对象存储**（S3 兼容，免费 10 GB）：书籍文件与封面改存桶内，下载走预签名或后端代理。
-- 环境变量：`DATABASE_URL`、`U3_*`、`COOKIE_SECURE=1`（HTTPS 下）。
+- 线上地址：**https://readtogether.go.altare.global**（`/health` 返回 `{"ok":true,"service":"readtogether","db":"postgres","storage":"u3"}`）
+- 代码仓库：https://github.com/wu741121460/readtogether （`main` 分支，公开）。推送到 `main` 后 Altare 自动部署。
+- App Hosting：Node.js 22（Fastify），区域 Singapore；构建 `npm ci` → `npm run build` → `npm run start`；监听 `process.env.PORT` 与 `0.0.0.0`；健康检查 `/health`；规格 1 GiB 内存 / 125% CPU / 15 GiB 磁盘（免费额度内）。
+- 数据：托管 Postgres（`DATABASE_URL`）+ U3 对象存储桶（`S3_ENDPOINT` / `S3_REGION` / `S3_BUCKET` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`）；书籍与封面存 U3，下载由后端代理并支持 Range（PDF 分段加载）。`COOKIE_SECURE=1`（HTTPS Cookie）。不开启 `DEMO_MODE`，演示快速登录在线上关闭。
+- 双模：`server/db.js` 设置 `DATABASE_URL` 时走 Postgres，否则回退 `node:sqlite`；`server/storage.js` 设置 `S3_BUCKET` 时走 S3/U3，否则回退本地 `data/uploads`。本地开发与端到端测试无需任何云端配置；`DATABASE_URL` 中的 `sslmode` 由 `db.js` 归一为显式 TLS 配置（托管库为自签证书）。
+- 注意：`server/index.js` 监听 0.0.0.0 且依赖 `process.env.PORT`；密钥仅存本地 `.deploy/altare.env`（不入库、不提交）。
 
 ## 后续版本（预留扩展口）
 
