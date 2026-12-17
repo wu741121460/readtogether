@@ -1,0 +1,115 @@
+# 共读 · 两个人，同一页
+
+双人异地实时同步共读 Web 应用（移动端优先，桌面端自适应）。
+支持 **EPUB / TXT（服务端自动转 EPUB 并分章）/ PDF**；任意一方翻页，另一方实时跟随到同一内容位置；共享划线、想法、书签、标签，单条可设为仅自己可见。
+主界面底部三栏「书架 / 娱乐 / 我的」：书架负责书与进度（最近打开置顶、已读完朱印、管理/移出书籍），我的负责资料、密码与书房管理（邀请码、退出、换房），娱乐天地是未来一起玩游戏/看视频的固定入口（当前为占位页）。
+
+## 目录结构
+
+```
+readtogether/
+├─ server/                 Node.js 后端（Fastify + Socket.IO + node:sqlite）
+│  ├─ index.js             路由、实时同步、静态托管
+│  ├─ db.js                SQLite 表结构与查询封装
+│  ├─ auth.js              scrypt 密码、Cookie 会话
+│  ├─ epubMeta.js          EPUB 元数据/封面解析
+│  └─ txt2epub.js          TXT → EPUB（识别"第X章/节/回/则…"自动分章）
+├─ web/                    前端（React 18 + TypeScript + Vite + epub.js + pdf.js）
+│  └─ src/
+│     ├─ pages/            登录、建房/加入、Home（底部三栏）、书架、娱乐天地、我的（资料/密码/书房管理）
+│     ├─ reader/           阅读器（EPUB / PDF）、划线工具条、笔记/目录/设置面板
+│     └─ styles.css        设计系统（纸白/米黄/护眼/夜间四主题）
+├─ scripts/
+│  ├─ sampleBooks.mjs      生成公版古诗文样书（EPUB/TXT/PDF）
+│  ├─ seed.mjs             通过真实 API 写入演示账号、书房、样书
+│  └─ e2e.mjs              无头 Edge 端到端验证 + 手机视口截图
+└─ screenshots/            e2e 输出效果图与 e2e-results.json
+```
+
+## 本地运行
+
+要求 Node.js ≥ 22.5（使用内置 `node:sqlite`）。
+
+```bash
+cd readtogether
+npm install
+npm run build                 # 构建前端到 dist/
+npm run seed                  # 先启动服务后执行，写入演示数据（lin / su）
+npm start                     # http://localhost:8787
+```
+
+演示账号：`lin` / `readtogether123`（林溪）、`su` / `readtogether123`（苏木），同一书房「晚间书房」。另有 `chen` / `readtogether123`（陈默，无书房），用于演示“输入邀请码加入”和“换书房”。
+
+开发模式（前端热更新）：`DEMO_MODE=1 npm run dev:server` 与 `npm run dev:web`（Vite 代理 /api 与 socket.io）。
+
+## 端到端验证与效果图
+
+```bash
+DEMO_MODE=1 npm start          # 另开终端
+npm run seed
+node scripts/e2e.mjs           # 无头 Edge，两个独立会话（林溪 / 苏木）
+```
+
+会输出 `screenshots/*.png` 与 `screenshots/e2e-results.json`，覆盖：
+
+- 选中文字 → 划线工具条 → 点色块保存划线（API 计数 +1）
+- 笔记面板、目录、设置与主题切换
+- **实时翻页同步**：林溪翻页 → 苏木落到同一内容位置（精确 CFI 相等）
+- **跟随方进度回写**：苏木被带动后，林溪界面上的“苏木进度”同步前进（EPUB 与 PDF 各一条断言）
+- **座位排序与已读完**：最后一本书打开后回到书架第一位；设置面板手动标记“已读完”，封面右下角出现朱印；PDF 翻到末页自动记 100% 并盖章
+- **底部三栏 / 娱乐天地 / 我的**：三栏切换、娱乐占位页、编辑昵称与头像配色
+- **换书房 / 退出 / 第三位用户**：苏木退出旧书房新建“周末书房”；无书房的陈默在 Gate 页输码加入；陈默在「我的」输码先退出周末书房再加入晚间书房；退出书房回到 Gate 页；修改密码后旧密码失效、新密码可登录
+- **暂停跟随 / 恢复跟随**：暂停时不被带走并显示对方进度，恢复后回到对方位置
+- **PDF 按页同步**：苏木翻到第 2 页 → 林溪同步到第 2 页
+- **TXT 自动分章**：转换后的目录三章
+
+## 关键设计
+
+### 同步定位：字符级 CFI，而不是页码
+
+- 两人屏幕、字号、主题不同，页码对不上。EPUB 用 **CFI 内容锚点**同步；PDF 用页码（固定版式，页码一致）。
+- epub.js 自带的 `relocated.start.cfi` 只定位到文本节点开头，中文长段落跨页时会让对方落到上一页。本实现在当前页用字符级 Range 二分计算 **首个可见字符的精确 CFI**（`preciseVisibleCfi`）再广播；接收方 `display(cfi)` 落到同一字符所在页。
+- epub.js 跨章节首次渲染时新视图尚未完成布局，按 CFI 定位可能只到章节首页；`displayPrecise` 在视图就绪后再定位一次（同一章节内重复定位无副作用）。
+- 防回环：程序化跳转期间 `suppressEmitRef` 抑制上报，且用 `lastSentRef` 去重；打开书籍的初始定位不广播。
+- **跟随回执（passive sync）**：跟随方跳到对方的位置后，会以 `passive: true` 把自己的新位置与进度回写并广播一次；对方只刷新“对方进度”显示与数据库，不再触发跳转。因此双方界面上的进度标记始终一致，也不会互相拉扯回环。
+- Socket.IO 房间 `book:{id}`；服务端保存进度并转发给房间内其他人；断线由 socket.io 自动重连，同时写库兜底。
+
+### 书房机制（单人单书房）
+
+- 一个账号同一时间只在一间书房，每间最多 2 人。邀请码入口：书架顶部/「我的 → 书房管理」可复制自己的码；对方在「注册登录后（尚无书房）→ 输入邀请码加入」，或在「我的 → 书房管理 → 输入邀请码加入其他书房」输入。
+- 已在书房时再输码/新建：先 `GET /api/rooms/preview?code=` 校验（无效/已满直接报错，不动当前书房），确认后 `POST /api/rooms/leave` 再 `POST /api/rooms/join`（或 `/api/rooms` 新建）。
+- 退出规则：书房还有对方时，只移除自己的成员身份，书、对方数据原样保留，自己的进度/标注也留存（重新加入可恢复）；最后一人退出则书房连同书文件、进度、标注一起清理。离开者的 Socket 会退出该书房与书籍房间，留下的人实时刷新。
+- 约束：一人只在一间书房，所以 `rooms/join`、`rooms` 对已有书房者返回 409（前端已先走退出确认）。
+
+### 书架排序与“已读完”
+
+- 排序按“我最近打开/翻页的时间”倒序（`progress.opened_at` / `updated_at` / `finished_at`），没碰过的书按导入时间倒序；`POST /api/books/:id/opened` 在打开书时静默记录，不广播、不带动对方。继续阅读卡则取双方最近打开/翻动的那本。
+- 读完判定：EPUB/TXT 到最后一页（`location.atEnd`）或 PDF 到最后一页即进度记 100%，`saveProgress` 自动写入 `finished_at`；也可在阅读设置里手动标记/取消（`POST /api/books/:id/finished`）。封面右下角与继续阅读卡显示朱印“已读完”。
+
+### 数据模型（server/db.js）
+
+users(含 avatar_color) / sessions / rooms(6 位邀请码，最多 2 人) / room_members / books / progress(user+book 唯一；含 finished_at、opened_at) / annotations
+（type: highlight|underline|note|bookmark；cfi/page/text/note/color/tags/visibility=shared|private）。`ensureColumn` 负责旧库的轻量迁移（ADD COLUMN）。
+
+私密笔记只在 REST 查询层对本人可见；共享内容通过 `annotations:refresh` 实时刷新到两人界面。
+
+### 账号与隐私
+
+- 用户名 + 密码，scrypt 加盐哈希，httpOnly Cookie 会话（30 天），不引入第三方登录。
+- 书房邀请码 6 位，最多两人；无公开书库、无公开注册入口以外的曝光面。
+
+## 部署到 Altare（下一步）
+
+Altare App Hosting 通过 GitHub 仓库自动识别 Node.js：`npm install` → `npm run build` → `npm start`，监听 `process.env.PORT` 与 `0.0.0.0`（本项目已满足），健康检查路径为 `/health`。
+
+**注意**：当前 MVP 为本地演示，数据落在 `data/`（SQLite 文件 + 上传文件）。Altare App Hosting 的磁盘是临时文件系统，直接部署会在每次发布后丢失数据。正式部署前需要把存储层替换为：
+
+- **Postgres**（Altare 免费 1 个，256 MB / 1 GB）：替换 `server/db.js` 及 `q.all/get/run` 的 SQL 方言（占位符 `?` → `$1`，`INSERT … ON CONFLICT` 基本兼容，`node:sqlite` 的同步调用改为 async）。
+- **U3 对象存储**（S3 兼容，免费 10 GB）：书籍文件与封面改存桶内，下载走预签名或后端代理。
+- 环境变量：`DATABASE_URL`、`U3_*`、`COOKIE_SECURE=1`（HTTPS 下）。
+
+## 后续版本（预留扩展口）
+
+- 读书统计 / 连续天数、全文搜索、查词翻译、PWA 离线缓存。
+- 一起玩游戏：娱乐天地页已留入口与占位卡；后续复用同一 Socket.IO 房间，加 `game:*` 事件即可。
+- 一起看视频：自己手里的 mp4 / 直链可行（复用房间同步 play/pause/seek）；爱奇艺/腾讯/B站等受 DRM 与跨域限制，网页端不可行。
