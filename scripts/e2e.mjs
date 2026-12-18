@@ -220,6 +220,42 @@ async function main() {
     await waitFor(lin.session, `window.__rt && window.__rt.isReady && window.__rt.isReady()`, { label: '林溪阅读器就绪' });
     await sleep(900);
     await waitFor(lin.session, `document.querySelector('.partner-pill.online')`, { timeout: 6000, label: '对方在线状态' }).catch(() => console.log('  (对方在线状态未出现，继续)'));
+    await waitFor(lin.session, `document.querySelector('.legend-partner.online')`, { timeout: 6000, label: '底部常驻在线状态' }).catch(() => console.log('  (底部在线状态未出现，继续)'));
+
+    // 读书时（菜单收起态）底部始终显示对方是否在线：苏木离开阅读页 → 离线；重新进入 → 在线
+    const linFooterPresence = () => ev(lin.session, `(() => {
+      const el = document.querySelector('.legend-partner');
+      const st = document.querySelector('.legend-partner-state');
+      return { text: el ? el.innerText : '', state: st ? st.innerText.trim() : '', online: !!el && el.classList.contains('online'), menus: document.querySelector('.reader').className };
+    })()`);
+    const readerPresenceOnline = await linFooterPresence();
+    await shot(lin.session, '03a-reader-partner-online.png');
+    await ev(su.session, `location.hash = '#/'`);
+    await waitFor(su.session, `document.querySelector('.shelf-page') && !document.querySelector('.reader')`, { label: '苏木离开阅读页' });
+    let readerPresenceOffline = null;
+    for (let i = 0; i < 50; i++) {
+      const p = await linFooterPresence();
+      if (!p.online && p.state === '离线') { readerPresenceOffline = p; break; }
+      await sleep(150);
+    }
+    await shot(lin.session, '03b-reader-partner-offline.png');
+    await ev(su.session, `location.hash = '#/book/${EPUB}'`);
+    await waitFor(su.session, `window.__rt && window.__rt.isReady && window.__rt.isReady()`, { timeout: 30000, label: '苏木重新进入共读' });
+    await waitFor(su.session, `document.querySelector('.reader-top') && document.querySelector('.legend-partner.online')`, { timeout: 8000, label: '苏木阅读器就绪' });
+    let readerPresenceAgain = null;
+    for (let i = 0; i < 50; i++) {
+      const p = await linFooterPresence();
+      if (p.online && p.state === '在线') { readerPresenceAgain = p; break; }
+      await sleep(150);
+    }
+    results.readerPresence = {
+      online: readerPresenceOnline,
+      offline: readerPresenceOffline,
+      again: readerPresenceAgain,
+      ok: Boolean(readerPresenceOnline.online && readerPresenceOnline.state === '在线' && /menus-closed/.test(readerPresenceOnline.menus) && readerPresenceOffline && readerPresenceOffline.state === '离线' && /menus-closed/.test(readerPresenceOffline.menus) && readerPresenceAgain && readerPresenceAgain.online && readerPresenceAgain.state === '在线'),
+    };
+    console.log('  阅读中底部在线状态:', results.readerPresence.ok ? '通过 ✓' : '未通过 ✗', JSON.stringify({ online: readerPresenceOnline.state, offline: readerPresenceOffline && readerPresenceOffline.state, again: readerPresenceAgain && readerPresenceAgain.state }));
+    await sleep(600);
 
     // 林溪的划线 / 想法（含一条私密）
     await ev(lin.session, annotationScript(EPUB, { para: 1, text: '黄发垂髫，并怡然自乐。', type: 'note', color: 'pink', tags: ['喜欢'], note: '这句颜色真好，像水彩画里的黄昏。' }));
@@ -349,20 +385,22 @@ async function main() {
 
     /* ---------- 9. 暂停跟随 / 恢复跟随 ---------- */
     console.log('9) 暂停跟随与恢复跟随');
-    await ev(lin.session, `document.querySelector('.follow-pause').click()`);
+    await ev(lin.session, `document.querySelector('.follow-toggle').click()`);
     await sleep(300);
+    const pausedToggleText = await ev(lin.session, `document.querySelector('.follow-toggle').innerText.trim()`);
     await ev(su.session, `window.__rt.rendition.display(0.8).then(() => true)`);
     await sleep(1600);
     const linPausedP = await ev(lin.session, `window.__rt.preciseCfi()`);
     const bannerText = await ev(lin.session, `document.querySelector('.follow-banner') ? document.querySelector('.follow-banner').innerText : ''`);
     const su80P = await ev(su.session, `window.__rt.preciseCfi()`);
-    results.pause = { stayed: linPausedP !== su80P, bannerShown: !!bannerText, banner: bannerText.replace(/\n/g, ' ') };
+    results.pause = { stayed: linPausedP !== su80P, bannerShown: !!bannerText, banner: bannerText.replace(/\n/g, ' '), pausedToggleText, togglePaused: pausedToggleText.includes('恢复跟随') };
     await shot(lin.session, '08-paused.png');
     await ev(lin.session, `document.querySelector('.follow-banner button').click()`);
     await sleep(2000);
     const linResumedP = await ev(lin.session, `window.__rt.preciseCfi()`);
     const su80After = await ev(su.session, `window.__rt.preciseCfi()`);
-    results.resume = { ok: linResumedP === su80After, linResumedP: linResumedP.slice(-30), su80P: su80After.slice(-30) };
+    const resumedToggleText = await ev(lin.session, `document.querySelector('.follow-toggle').innerText.trim()`);
+    results.resume = { ok: linResumedP === su80After, linResumedP: linResumedP.slice(-30), su80P: su80After.slice(-30), resumedToggleText, toggleFollowing: resumedToggleText.includes('跟随中') };
     console.log('  暂停/恢复:', results.pause, results.resume);
 
     /* ---------- 10. 回到书架（含对方进度） ---------- */
@@ -389,7 +427,7 @@ async function main() {
     results.pdfSync = { linChip, suChip, ok: linChip.trim() === suChip.trim() && linChip.trim().startsWith('2') };
     await sleep(500);
     const suSeesLinTxt = await ev(su.session, `(() => { const el = document.querySelector('.legend-partner'); return el ? el.innerText.replace(/\\s+/g, ' ').trim() : ''; })()`);
-    results.pdfEcho = { suSeesLin: suSeesLinTxt, ok: /林溪\s*67%/.test(suSeesLinTxt) };
+    results.pdfEcho = { suSeesLin: suSeesLinTxt, ok: /林溪\s*(在线|离线)\s*67%/.test(suSeesLinTxt) };
     console.log('  PDF 同步:', results.pdfSync, 'PDF 跟随回写:', results.pdfEcho.ok ? '通过 ✓' : '未通过 ✗', results.pdfEcho.suSeesLin);
 
     /* ---------- 12. TXT → EPUB：目录校验 ---------- */
@@ -667,13 +705,26 @@ async function main() {
     const readerUi = () => ev(lin.session, `(() => {
       const root = document.querySelector('.reader');
       const cs = (sel) => getComputedStyle(document.querySelector(sel));
-      const foot = document.querySelector('.reader-foot').getBoundingClientRect();
+      const footEl = document.querySelector('.reader-foot');
+      const foot = footEl.getBoundingClientRect();
+      const partnerEl = document.querySelector('.legend-partner');
+      const toggle = document.querySelector('.follow-toggle');
+      const tRect = toggle ? toggle.getBoundingClientRect() : null;
+      const tStyle = toggle ? getComputedStyle(toggle) : null;
       return {
         cls: root.className,
         topOpacity: cs('.reader-top').opacity,
         barOpacity: cs('.reader-bar').opacity,
         footVisible: foot.height > 30 && foot.top < innerHeight,
-        footText: document.querySelector('.reader-foot').innerText.replace(/\\s+/g, ' ').trim(),
+        footText: footEl.innerText,
+        myText: (document.querySelector('.legend-me') || {}).innerText || '',
+        partnerText: partnerEl ? partnerEl.innerText : '',
+        partnerState: (document.querySelector('.legend-partner-state') || {}).innerText || '',
+        partnerOnline: !!partnerEl && partnerEl.classList.contains('online'),
+        toggleText: toggle ? toggle.innerText.trim() : '',
+        toggleVisible: !!toggle && tRect.width > 20 && tRect.height > 10 && tRect.top >= 0 && tRect.bottom <= innerHeight
+          && tStyle.visibility !== 'hidden' && tStyle.display !== 'none' && Number(tStyle.opacity) > 0.5,
+        progressInteractive: cs('.progress-input').pointerEvents !== 'none',
       };
     })()`);
 
@@ -732,7 +783,10 @@ async function main() {
 
     results.gestures = {
       initialMenusClosed: /menus-closed/.test(initialUi.cls) && initialUi.topOpacity === '0' && initialUi.barOpacity === '0',
-      footerAlwaysVisible: initialUi.footVisible && /已读 \d+%/.test(initialUi.footText),
+      footerAlwaysVisible: initialUi.footVisible && initialUi.myText.includes('我 ') && initialUi.myText.includes('%'),
+      followAlwaysVisible: initialUi.toggleVisible && initialUi.toggleText.includes('跟随中'),
+      progressDragAlwaysEnabled: initialUi.progressInteractive,
+      partnerAreaAlwaysVisible: initialUi.partnerText.length > 0,
       tapRight: gRight !== g0,
       tapLeftBack: gLeftBack === g0,
       tapRightAgain: gRight2 === gRight,
@@ -752,6 +806,9 @@ async function main() {
     };
     results.gestures.ok = results.gestures.initialMenusClosed
       && results.gestures.footerAlwaysVisible
+      && results.gestures.followAlwaysVisible
+      && results.gestures.progressDragAlwaysEnabled
+      && results.gestures.partnerAreaAlwaysVisible
       && results.gestures.tapRight && results.gestures.tapLeftBack
       && results.gestures.tapRightAgain && results.gestures.tapLeftBackAgain
       && results.gestures.swipeNext && results.gestures.swipeBack

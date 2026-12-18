@@ -1020,6 +1020,7 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
     '--r-ink': theme.ink,
     '--r-muted': theme.muted,
     '--r-soft': theme.soft,
+    '--r-online': settings.theme === 'dark' ? '#5cc28f' : '#2f8a5f',
   } as React.CSSProperties;
 
   // 菜单收起时，底部进度条区域同样支持“两侧翻页 / 中间呼出菜单”（EPUB 正文在 iframe 内，点不到外层）
@@ -1027,7 +1028,7 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
   const onReaderPointerUp = (e: React.PointerEvent) => {
     if (menusVisible || panel !== 'none') return;
     const t = e.target as HTMLElement | null;
-    if (t && typeof t.closest === 'function' && t.closest('.reader-body, button, .sel-bar, .follow-banner, .sheet-mask, .sheet')) return;
+    if (t && typeof t.closest === 'function' && t.closest('.reader-body, button, .sel-bar, .follow-banner, .sheet-mask, .sheet, .progress-wrap, .reader-bar')) return;
     const inner = e.currentTarget.querySelector('.reader-inner') as HTMLElement | null;
     if (!inner) return;
     const rect = inner.getBoundingClientRect();
@@ -1092,12 +1093,6 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
             </div>
           )}
 
-          {follow && (
-            <button className="follow-pause" onClick={pauseFollow} title="暂停跟随，自己先翻看">
-              跟随中
-            </button>
-          )}
-
           {selection && (
             <SelBar
               text={selection.text}
@@ -1116,7 +1111,15 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
                 ? `PDF · 第 ${pdfPage} 页${pdfTotal ? ` / 共 ${pdfTotal} 页` : ''}`
                 : chapterLabel || book?.title || ''}
             </span>
-            <span className="meta-percent">已读 {pctText}%</span>
+            <button
+              className={`follow-toggle ${follow ? 'following' : 'paused'}`}
+              onClick={follow ? pauseFollow : resumeFollow}
+              title={follow ? '正在跟随对方翻页，点击可暂停、自己先翻看' : '已暂停跟随，点击恢复并回到对方所在位置'}
+              aria-pressed={!follow}
+            >
+              <i className="follow-toggle-dot" aria-hidden="true" />
+              <span>{follow ? '跟随中' : '恢复跟随'}</span>
+            </button>
           </div>
 
           <div className="progress-wrap">
@@ -1141,14 +1144,22 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
                 onKeyUp={commitSlider}
               />
             </div>
-            {partner && (
-              <div className="progress-legend">
-                <span className="legend-me">我 {pctText}%</span>
-                <span className="legend-partner">
-                  {partnerName} {Math.round((partner.percent ?? 0) * 100)}%
+            <div className="progress-legend">
+              <span className="legend-me">我 {pctText}%</span>
+              {partner ? (
+                <span
+                  className={`legend-partner ${partnerOnline ? 'online' : 'offline'}`}
+                  title={partnerOnline ? `${partnerName} 正在和你一起读这本书` : `${partnerName} 暂时不在读这本书`}
+                >
+                  <i className="partner-dot" aria-hidden="true" />
+                  <span className="legend-partner-name">{partnerName}</span>
+                  <span className="legend-partner-state">{partnerOnline ? '在线' : '离线'}</span>
+                  <span className="legend-partner-pct">{Math.round((partner.percent ?? 0) * 100)}%</span>
                 </span>
-              </div>
-            )}
+              ) : (
+                <span className="legend-partner waiting">等待对方加入</span>
+              )}
+            </div>
           </div>
 
           <nav className="reader-bar">

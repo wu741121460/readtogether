@@ -432,10 +432,7 @@ img { -webkit-user-drag: none; }
 .reader-body { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .epub-host { position: absolute; inset: 0; }
 
-/* 沉浸阅读：底部常驻「章节 + 两人进度」，轻点中间才浮出菜单栏（目录/笔记/书签/设置），版面不重排 */
-.follow-pause { transition: opacity 0.2s ease; }
-.reader.menus-closed .follow-pause { opacity: 0; pointer-events: none; }
-.reader.menus-closed .progress-input { pointer-events: none; }
+/* 沉浸阅读：底部常驻「章节 + 跟随开关 + 两人进度与在线状态」，轻点中间才浮出菜单栏（目录/笔记/书签/设置），版面不重排 */
 .reader-toast { bottom: 140px; }
 
 .pdf-host { position: absolute; inset: 0; overflow: auto; display: flex; justify-content: center; align-items: flex-start; padding: 4px 0 8px; background: var(--r-soft); }
@@ -459,20 +456,28 @@ img { -webkit-user-drag: none; }
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22); backdrop-filter: blur(10px); animation: bannerIn 0.2s ease-out;
 }
 .follow-banner button { font-size: 11.5px; font-weight: 600; color: #2b211b; background: #f3d9a4; padding: 4px 10px; border-radius: 999px; }
-.follow-pause {
-  position: absolute; top: 8px; right: 10px; z-index: 6; font-size: 10.5px; letter-spacing: 0.04em;
-  color: var(--r-muted); background: var(--r-bg); border: 1px solid var(--r-soft);
-  padding: 3px 10px; border-radius: 999px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06); opacity: 0.9;
-}
+.reader.menus-open .follow-banner { top: calc(env(safe-area-inset-top) + 60px); }
 
 .reader-foot {
   position: relative; z-index: 9; flex-shrink: 0; padding-bottom: env(safe-area-inset-bottom);
   background: var(--r-bg);
   box-shadow: 0 -6px 18px -16px rgba(40, 28, 16, 0.4);
 }
-.reader-meta { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 4px 22px 2px; font-size: 11px; color: var(--r-muted); }
-.meta-chapter { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 72%; }
+.reader-meta { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 4px 18px 2px 22px; font-size: 11px; color: var(--r-muted); }
+.meta-chapter { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .meta-percent { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.follow-toggle {
+  display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+  font-size: 10.5px; font-weight: 600; letter-spacing: 0.02em;
+  padding: 3px 9px 3px 8px; border-radius: 999px;
+  color: var(--r-muted); background: var(--r-soft); border: 1px solid transparent;
+  transition: background 0.18s ease, color 0.18s ease, transform 0.12s ease;
+}
+.follow-toggle:active { transform: scale(0.96); }
+.follow-toggle-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--r-online); flex-shrink: 0; }
+.follow-toggle.following .follow-toggle-dot { box-shadow: 0 0 0 2px rgba(63, 174, 122, 0.16); }
+.follow-toggle.paused { color: #fff8ee; background: var(--accent); box-shadow: 0 2px 8px rgba(180, 84, 50, 0.28); }
+.follow-toggle.paused .follow-toggle-dot { background: #fff8ee; }
 .progress-wrap { padding: 0 18px 3px; }
 .progress-track { position: relative; height: 20px; display: flex; align-items: center; }
 .progress-rail { position: relative; width: 100%; height: 3px; border-radius: 2px; background: var(--r-soft); }
@@ -486,8 +491,16 @@ img { -webkit-user-drag: none; }
   transform: translate(-50%, -50%); box-shadow: 0 0 0 2px var(--r-bg); pointer-events: none; transition: left 0.25s ease;
 }
 .progress-input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; margin: 0; }
-.progress-legend { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--r-muted); margin-top: -2px; padding: 0 2px; }
-.legend-partner { color: var(--partner); }
+.progress-legend { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 10.5px; color: var(--r-muted); margin-top: -2px; padding: 0 2px; min-height: 16px; }
+.legend-me { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.legend-partner { display: inline-flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; color: var(--r-muted); }
+.legend-partner.online { color: var(--r-online); font-weight: 600; }
+.legend-partner .partner-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--r-muted); opacity: 0.6; flex-shrink: 0; }
+.legend-partner.online .partner-dot { background: var(--r-online); opacity: 1; box-shadow: 0 0 0 2px rgba(63, 174, 122, 0.18); }
+.legend-partner-name { max-width: 64px; overflow: hidden; text-overflow: ellipsis; }
+.legend-partner-state { font-size: 10px; font-weight: 600; letter-spacing: 0.02em; }
+.legend-partner-pct { font-variant-numeric: tabular-nums; color: var(--r-muted); font-weight: 500; }
+.legend-partner.waiting { opacity: 0.7; }
 
 .reader-bar {
   position: absolute; left: 0; right: 0; bottom: 100%;
