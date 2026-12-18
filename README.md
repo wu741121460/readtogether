@@ -117,6 +117,7 @@ users(含 avatar_color) / sessions / rooms(6 位邀请码，最多 2 人) / room
 ## 线上部署（Altare App Hosting · Always Free）
 
 - 线上地址：**https://readtogether.go.altare.global**（`/health` 返回 `{"ok":true,"service":"readtogether","db":"postgres","storage":"u3"}`）
+- 短地址：**https://gongdu.go.altare.global**（同一应用的另一域名，在 Altare 控制台「应用 → readtogether → 网络 → 添加域名」添加；HTTPS 反代含 WebSocket，证书由平台自动签发）。每个应用最多 5 个域名，旧地址保留可用；如需自己的域名可点「添加自定义域名」，把域名 CNAME 到 `readtogether.go.altare.global`，平台自动签发证书。
 - 代码仓库：https://github.com/wu741121460/readtogether （`main` 分支，公开）。推送到 `main` 后 Altare 自动部署。
 - App Hosting：Node.js 22（Fastify），区域 Singapore；构建 `npm ci` → `npm run build` → `npm run start`；监听 `process.env.PORT` 与 `0.0.0.0`；健康检查 `/health`；规格 1 GiB 内存 / 125% CPU / 15 GiB 磁盘（免费额度内）。
 - 数据：托管 Postgres（`DATABASE_URL`）+ U3 对象存储桶（`S3_ENDPOINT` / `S3_REGION` / `S3_BUCKET` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`）；书籍与封面存 U3，下载由后端代理并支持 Range（PDF 分段加载）。`COOKIE_SECURE=1`（HTTPS Cookie）。不开启 `DEMO_MODE`，演示快速登录在线上关闭。
