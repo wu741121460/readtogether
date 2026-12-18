@@ -402,9 +402,14 @@ img { -webkit-user-drag: none; }
   .reader-inner { border-left: 1px solid rgba(0, 0, 0, 0.05); border-right: 1px solid rgba(0, 0, 0, 0.05); }
 }
 .reader-top {
-  flex-shrink: 0; min-height: 52px; display: flex; align-items: center; gap: 6px;
-  padding: calc(env(safe-area-inset-top) + 4px) 10px 2px 6px;
+  position: absolute; top: 0; left: 0; right: 0; z-index: 9;
+  min-height: 52px; display: flex; align-items: center; gap: 6px;
+  padding: calc(env(safe-area-inset-top) + 4px) 10px 6px 6px;
+  background: var(--r-bg);
+  opacity: 0; transform: translateY(-14px); pointer-events: none;
+  transition: opacity 0.22s ease, transform 0.22s ease;
 }
+.reader.menus-open .reader-top { opacity: 1; transform: none; pointer-events: auto; }
 .icon-btn { width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; color: inherit; flex-shrink: 0; }
 .icon-btn.ink { color: var(--ink); }
 .reader-title {
@@ -427,12 +432,11 @@ img { -webkit-user-drag: none; }
 .reader-body { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .epub-host { position: absolute; inset: 0; }
 
-/* 沉浸阅读：轻点中间收起 / 呼出上下菜单（类似微信读书），版面不重排 */
-.reader-top, .reader-foot { transition: opacity 0.22s ease, transform 0.22s ease; }
-.reader.chrome-hidden .reader-top { opacity: 0; transform: translateY(-16px); pointer-events: none; }
-.reader.chrome-hidden .reader-foot { opacity: 0; transform: translateY(20px); pointer-events: none; }
-.reader.chrome-hidden .follow-pause { opacity: 0; pointer-events: none; }
-.reader.chrome-hidden .reader-toast { bottom: 40px; }
+/* 沉浸阅读：底部常驻「章节 + 两人进度」，轻点中间才浮出菜单栏（目录/笔记/书签/设置），版面不重排 */
+.follow-pause { transition: opacity 0.2s ease; }
+.reader.menus-closed .follow-pause { opacity: 0; pointer-events: none; }
+.reader.menus-closed .progress-input { pointer-events: none; }
+.reader-toast { bottom: 140px; }
 
 .pdf-host { position: absolute; inset: 0; overflow: auto; display: flex; justify-content: center; align-items: flex-start; padding: 4px 0 8px; background: var(--r-soft); }
 .pdf-canvas { box-shadow: 0 4px 18px rgba(0, 0, 0, 0.16); background: #fff; display: block; }
@@ -461,12 +465,16 @@ img { -webkit-user-drag: none; }
   padding: 3px 10px; border-radius: 999px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06); opacity: 0.9;
 }
 
-.reader-foot { flex-shrink: 0; padding-bottom: env(safe-area-inset-bottom); }
-.reader-meta { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 2px 22px 4px; font-size: 11px; color: var(--r-muted); }
+.reader-foot {
+  position: relative; z-index: 9; flex-shrink: 0; padding-bottom: env(safe-area-inset-bottom);
+  background: var(--r-bg);
+  box-shadow: 0 -6px 18px -16px rgba(40, 28, 16, 0.4);
+}
+.reader-meta { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 4px 22px 2px; font-size: 11px; color: var(--r-muted); }
 .meta-chapter { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 72%; }
 .meta-percent { flex-shrink: 0; font-variant-numeric: tabular-nums; }
-.progress-wrap { padding: 0 18px; }
-.progress-track { position: relative; height: 24px; display: flex; align-items: center; }
+.progress-wrap { padding: 0 18px 3px; }
+.progress-track { position: relative; height: 20px; display: flex; align-items: center; }
 .progress-rail { position: relative; width: 100%; height: 3px; border-radius: 2px; background: var(--r-soft); }
 .progress-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px; background: var(--accent); }
 .progress-thumb {
@@ -478,10 +486,18 @@ img { -webkit-user-drag: none; }
   transform: translate(-50%, -50%); box-shadow: 0 0 0 2px var(--r-bg); pointer-events: none; transition: left 0.25s ease;
 }
 .progress-input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; margin: 0; }
-.progress-legend { display: flex; justify-content: space-between; font-size: 10px; color: var(--r-muted); margin-top: -3px; padding: 0 2px; }
+.progress-legend { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--r-muted); margin-top: -2px; padding: 0 2px; }
 .legend-partner { color: var(--partner); }
 
-.reader-bar { display: flex; align-items: center; justify-content: space-around; padding: 6px 14px 10px; }
+.reader-bar {
+  position: absolute; left: 0; right: 0; bottom: 100%;
+  display: flex; align-items: center; justify-content: space-around;
+  padding: 7px 14px 9px; background: var(--r-bg); border-top: 1px solid var(--r-soft);
+  box-shadow: 0 -10px 24px -16px rgba(40, 28, 16, 0.45);
+  opacity: 0; transform: translateY(12px); pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+.reader.menus-open .reader-bar { opacity: 1; transform: none; pointer-events: auto; }
 .bar-btn {
   display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: 10px; color: var(--r-muted);
   padding: 6px 12px; border-radius: 12px; min-width: 56px;
@@ -638,7 +654,13 @@ img { -webkit-user-drag: none; }
   border-radius: 999px; max-width: 82vw; text-align: center; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
   animation: toastIn 0.22s ease-out; backdrop-filter: blur(8px);
 }
-.reader-toast { bottom: 136px; }
+
+/* 书房管理：成员在线状态 */
+.room-member { position: relative; }
+.room-online-dot { width: 7px; height: 7px; border-radius: 50%; background: #c9bfb2; flex-shrink: 0; }
+.room-online-dot.online { background: #3fae7a; box-shadow: 0 0 0 2px rgba(63, 174, 122, 0.18); }
+.room-member-status { font-size: 10.5px; color: var(--faint); }
+.room-member-status.online { color: #2f9467; font-weight: 600; }
 
 /* 动画 */
 @keyframes sheetUp { from { transform: translateY(26px); opacity: 0; } to { transform: none; opacity: 1; } }

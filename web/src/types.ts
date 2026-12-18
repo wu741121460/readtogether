@@ -40,6 +40,7 @@ export interface Room {
   inviteCode: string;
   createdAt: number;
   members: User[];
+  onlineUserIds?: string[];
 }
 
 export interface Annotation {

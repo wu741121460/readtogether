@@ -477,6 +477,42 @@ async function main() {
     const eveningCode = (await ev(lin.session, `document.querySelector('.invite-box .invite-code').innerText.trim()`)).toUpperCase();
     const meInfo = JSON.parse(await ev(lin.session, `JSON.stringify({ name: document.querySelector('.profile-name').innerText.trim(), handle: document.querySelector('.profile-handle').innerText.trim(), room: document.querySelector('.room-current-name').innerText.trim(), hasPwd: !!document.querySelector('.pwd-old') })`));
     await shot(lin.session, '19-me.png');
+
+    // 书房管理：两人在线状态（实时）；苏木离开页面后变离线，回来后又变在线
+    const roomStatus = () => ev(lin.session, `Array.from(document.querySelectorAll('.room-member')).map((el) => ({ text: el.innerText.replace(/\\s+/g, ' ').trim(), status: el.querySelector('.room-member-status')?.textContent.trim() || '' }))`);
+    const waitStatuses = async (want, count) => {
+      for (let i = 0; i < 40; i++) {
+        const st = await roomStatus();
+        if (st.length === 2 && st.filter((m) => m.status === want).length === count) return st;
+        await sleep(200);
+      }
+      return await roomStatus();
+    };
+    const presenceOnline = await waitStatuses('在线', 2);
+    await shot(lin.session, '19b-room-presence.png');
+    // 关闭苏木的标签页：连接断开，林溪页面上的“在线”应立即变成“离线”
+    await cdp.send('Target.closeTarget', { targetId: su.targetId });
+    const presenceOffline = await waitStatuses('离线', 1);
+    await shot(lin.session, '19c-room-offline.png');
+    // 重新打开苏木的页面，应恢复“在线”
+    const suBack = await newPage();
+    su.session = suBack.session;
+    su.targetId = suBack.targetId;
+    su.browserContextId = suBack.browserContextId;
+    await cdp.send('Page.navigate', { url: demoLoginUrl('su', '/') }, su.session);
+    await waitFor(su.session, `document.querySelector('.shelf-page')`, { timeout: 30000, label: '苏木回到书架' });
+    const presenceAgain = await waitStatuses('在线', 2);
+    const roomPresence = {
+      online: presenceOnline,
+      offline: presenceOffline,
+      again: presenceAgain,
+      ok: presenceOnline.filter((m) => m.status === '在线').length === 2
+        && presenceOffline.filter((m) => m.status === '在线').length === 1
+        && presenceOffline.filter((m) => m.status === '离线').length === 1
+        && presenceAgain.filter((m) => m.status === '在线').length === 2,
+    };
+    results.roomPresence = roomPresence;
+    console.log('  书房在线状态:', roomPresence.ok ? '通过 ✓' : '未通过 ✗', JSON.stringify(roomPresence.online.map((m) => m.text)));
     await ev(lin.session, `document.querySelector('.profile-edit-btn').click()`);
     await waitFor(lin.session, `document.querySelector('.me-name-input')`);
     await setInput(lin.session, '.me-name-input', '林小溪');
@@ -491,7 +527,7 @@ async function main() {
       meInfo,
       eveningCode,
       meAfter,
-      ok: funInfo.cards === 2 && funInfo.soon === 2 && funInfo.tabs.join('/') === '书架/娱乐/我的' && meInfo.room === '晚间书房' && meInfo.hasPwd && eveningCode.length === 6 && meAfter.displayName === '林小溪' && meAfter.avatarColor === 'rose',
+      ok: funInfo.cards === 2 && funInfo.soon === 2 && funInfo.tabs.join('/') === '书架/娱乐/我的' && meInfo.room === '晚间书房' && meInfo.hasPwd && eveningCode.length === 6 && meAfter.displayName === '林小溪' && meAfter.avatarColor === 'rose' && roomPresence.ok,
     };
     console.log('  三栏/娱乐/我的:', results.tabsAndProfile.ok ? '通过 ✓' : '未通过 ✗', results.tabsAndProfile);
 
@@ -613,40 +649,58 @@ async function main() {
     await sleep(1000);
 
     const cfi = () => ev(lin.session, `window.__rt.preciseCfi()`);
-    const gesture = (downX, downY, upX, upY) => ev(lin.session, `(() => {
-      const rt = window.__rt;
-      const cs = rt.rendition.getContents();
-      const c = cs[cs.length - 1];
-      const doc = c.document, win = c.window;
-      const mk = (type, x, y) => new win.PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 21, pointerType: 'touch', isPrimary: true, button: 0 });
-      const target = doc.body || doc.documentElement;
-      target.dispatchEvent(mk('pointerdown', ${downX}, ${downY}));
-      target.dispatchEvent(mk('pointerup', ${upX}, ${upY}));
-      return true;
+    // 用 CDP 原生触摸事件（不是合成事件），坐标是外层视口坐标，和真人手指一致
+    const tap = async (x, y) => {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 1 }] }, lin.session);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }, lin.session);
+      await sleep(800);
+    };
+    const swipe = async (x1, x2, y = 620) => {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x1, y, id: 1 }] }, lin.session);
+      const steps = 6;
+      for (let i = 1; i <= steps; i++) {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x1 + ((x2 - x1) * i) / steps, y, id: 1 }] }, lin.session);
+      }
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }, lin.session);
+      await sleep(800);
+    };
+    const readerUi = () => ev(lin.session, `(() => {
+      const root = document.querySelector('.reader');
+      const cs = (sel) => getComputedStyle(document.querySelector(sel));
+      const foot = document.querySelector('.reader-foot').getBoundingClientRect();
+      return {
+        cls: root.className,
+        topOpacity: cs('.reader-top').opacity,
+        barOpacity: cs('.reader-bar').opacity,
+        footVisible: foot.height > 30 && foot.top < innerHeight,
+        footText: document.querySelector('.reader-foot').innerText.replace(/\\s+/g, ' ').trim(),
+      };
     })()`);
 
+    const initialUi = await readerUi();
     const g0 = await cfi();
-    await gesture(340, 320, 340, 320);          // 轻点右侧 → 下一页
-    await sleep(900);
+    await tap(340, 620);                        // 轻点右侧 → 下一页
     const gRight = await cfi();
-    await gesture(40, 320, 40, 320);            // 轻点左侧 → 上一页
-    await sleep(900);
+    await tap(50, 620);                         // 轻点左侧 → 上一页
     const gLeftBack = await cfi();
-    await gesture(330, 320, 70, 320);           // 左滑 → 下一页
-    await sleep(900);
+    await tap(340, 620);                        // 再往后一页，确保跨页后坐标换算仍然正确
+    await sleep(300);
+    const gRight2 = await cfi();
+    await tap(50, 620);
+    await sleep(300);
+    const gLeftBack2 = await cfi();
+    await swipe(330, 70);                       // 左滑 → 下一页
     const gSwipe = await cfi();
-    await gesture(70, 320, 330, 320);           // 右滑 → 上一页
-    await sleep(900);
+    await swipe(70, 330);                       // 右滑 → 上一页
     const gSwipeBack = await cfi();
 
-    // 中间轻点：收起菜单 → 沉浸阅读；再点恢复
-    await gesture(195, 320, 195, 320);
-    await sleep(500);
-    const chromeHiddenAfterTap = await ev(lin.session, `document.querySelector('.reader').classList.contains('chrome-hidden') && getComputedStyle(document.querySelector('.reader-top')).opacity === '0'`);
+    // 初始：菜单收起，底部仍常驻章节与进度；轻点中间 → 浮出菜单栏；再点收起
+    await tap(195, 620);
+    const openedUi = await readerUi();
+    await shot(lin.session, '27-reader-menus.png');
+    await tap(195, 620);
+    const closedUi = await readerUi();
     await shot(lin.session, '26-reader-immersive.png');
-    await gesture(195, 320, 195, 320);
-    await sleep(500);
-    const chromeShownAfterTap = await ev(lin.session, `!document.querySelector('.reader').classList.contains('chrome-hidden') && getComputedStyle(document.querySelector('.reader-top')).opacity === '1'`);
 
     // 键盘：主文档 → 下一页；iframe 内 → 上一页
     await ev(lin.session, `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })); true`);
@@ -656,47 +710,54 @@ async function main() {
     await sleep(900);
     const gKeyBack = await cfi();
 
-    // PDF：中间点按收起/恢复菜单、两侧热区翻页
+    // PDF：初始只有底部进度；中间点按浮出/收起菜单；两侧热区翻页
     await ev(lin.session, `location.hash = '#/book/${PDF}'`);
     await waitFor(lin.session, `(() => { const c = document.querySelector('.pdf-canvas'); return c && c.width > 0 && document.querySelector('.pdf-page-chip'); })()`, { label: '手势测试 PDF 渲染' });
     await sleep(600);
     const pdfBefore = await ev(lin.session, `document.querySelector('.pdf-page-chip').innerText.trim()`);
+    const pdfInitialUi = await readerUi();
     await ev(lin.session, `document.querySelector('.pdf-canvas').click()`);
     await sleep(450);
-    const pdfChromeHidden = await ev(lin.session, `document.querySelector('.reader').classList.contains('chrome-hidden')`);
+    const pdfChromeHidden = await ev(lin.session, `document.querySelector('.reader').classList.contains('menus-open')`);
     await ev(lin.session, `document.querySelector('.pdf-canvas').click()`);
     await sleep(450);
-    const pdfChromeShown = await ev(lin.session, `!document.querySelector('.reader').classList.contains('chrome-hidden')`);
+    const pdfChromeShown = await ev(lin.session, `!document.querySelector('.reader').classList.contains('menus-open')`);
     await ev(lin.session, `document.querySelector('.pdf-zone.right').click()`);
     await sleep(900);
     const pdfAfterRight = await ev(lin.session, `document.querySelector('.pdf-page-chip').innerText.trim()`);
     await ev(lin.session, `document.querySelector('.pdf-zone.left').click()`);
     await sleep(900);
     const pdfAfterLeft = await ev(lin.session, `document.querySelector('.pdf-page-chip').innerText.trim()`);
-    const pnum = (s) => Number(String(s || '').split('/')[0].trim());
+    const pnum = (st) => Number(String(st || '').split('/')[0].trim());
 
     results.gestures = {
+      initialMenusClosed: /menus-closed/.test(initialUi.cls) && initialUi.topOpacity === '0' && initialUi.barOpacity === '0',
+      footerAlwaysVisible: initialUi.footVisible && /已读 \d+%/.test(initialUi.footText),
       tapRight: gRight !== g0,
       tapLeftBack: gLeftBack === g0,
+      tapRightAgain: gRight2 === gRight,
+      tapLeftBackAgain: gLeftBack2 === g0,
       swipeNext: gSwipe === gRight,
       swipeBack: gSwipeBack === g0,
-      chromeHiddenAfterTap,
-      chromeShownAfterTap,
+      menusOpenOnMiddleTap: /menus-open/.test(openedUi.cls) && openedUi.topOpacity === '1' && openedUi.barOpacity === '1' && openedUi.footVisible,
+      menusClosedAgain: /menus-closed/.test(closedUi.cls) && closedUi.topOpacity === '0' && closedUi.barOpacity === '0' && closedUi.footVisible,
       keyNext: gKeyRight === gRight,
       keyBack: gKeyBack === g0,
       pdfBefore,
       pdfAfterRight,
       pdfAfterLeft,
-      pdfChromeHidden,
-      pdfChromeShown,
+      pdfMenusOpen: pdfChromeHidden,
+      pdfMenusClosed: pdfChromeShown,
+      pdfFooterVisible: pdfInitialUi.footVisible,
     };
-    results.gestures.ok = results.gestures.tapRight
-      && results.gestures.tapLeftBack
-      && results.gestures.swipeNext
-      && results.gestures.swipeBack
-      && chromeHiddenAfterTap && chromeShownAfterTap
+    results.gestures.ok = results.gestures.initialMenusClosed
+      && results.gestures.footerAlwaysVisible
+      && results.gestures.tapRight && results.gestures.tapLeftBack
+      && results.gestures.tapRightAgain && results.gestures.tapLeftBackAgain
+      && results.gestures.swipeNext && results.gestures.swipeBack
+      && results.gestures.menusOpenOnMiddleTap && results.gestures.menusClosedAgain
       && results.gestures.keyNext && results.gestures.keyBack
-      && pdfChromeHidden && pdfChromeShown
+      && results.gestures.pdfMenusOpen && results.gestures.pdfMenusClosed && results.gestures.pdfFooterVisible
       && pnum(pdfAfterRight) === pnum(pdfBefore) + 1
       && pnum(pdfAfterLeft) === pnum(pdfBefore);
     console.log('  阅读手势:', results.gestures.ok ? '通过 ✓' : '未通过 ✗', results.gestures);

@@ -250,6 +250,7 @@ app.get('/api/rooms/current', async (req, reply) => {
       inviteCode: room.invite_code,
       createdAt: room.created_at,
       members: members.map(publicUser),
+      onlineUserIds: onlineUserIdsInRoom(room.id),
     },
     books: await Promise.all(books.map((b) => bookJson(b, user.id))),
   };
@@ -305,6 +306,7 @@ app.post('/api/rooms/leave', async (req, reply) => {
   for (const s of io.sockets.sockets.values()) {
     if (s.data?.user?.id !== user.id) continue;
     s.leave(`room:${room.id}`);
+    s.data.rooms?.delete(room.id);
     for (const bid of [...(s.data.books || [])]) {
       const b = await q.get('SELECT room_id FROM books WHERE id = ?', bid);
       if (!b || b.room_id === room.id) {
@@ -318,6 +320,7 @@ app.post('/api/rooms/leave', async (req, reply) => {
     try { await broadcastPresence(bid); } catch {}
   }
   if (!dissolved) {
+    await broadcastRoomPresence(room.id);
     io.to(`room:${room.id}`).emit('library:changed', { memberLeft: true });
     io.to(`room:${room.id}`).emit('room:changed', { roomId: room.id });
   }
@@ -336,6 +339,9 @@ app.post('/api/rooms', async (req, reply) => {
     await t.run('INSERT INTO rooms (id, name, invite_code, created_by, created_at) VALUES (?, ?, ?, ?, ?)', id, name, code, user.id, now());
     await t.run('INSERT INTO room_members (room_id, user_id, joined_at) VALUES (?, ?, ?)', id, user.id, now());
   });
+  for (const sock of io.sockets.sockets.values()) {
+    if (sock.data?.user?.id === user.id) await joinRoom(sock, id);
+  }
   return { roomId: id, inviteCode: code };
 });
 
@@ -350,6 +356,14 @@ app.post('/api/rooms/join', async (req, reply) => {
   const count = await q.get('SELECT COUNT(*) AS c FROM room_members WHERE room_id = ?', room.id);
   if (count.c >= 2) return reply.code(409).send({ error: '这个书房已经满员（最多两人）' });
   await q.run('INSERT INTO room_members (room_id, user_id, joined_at) VALUES (?, ?, ?)', room.id, user.id, now());
+  for (const sock of io.sockets.sockets.values()) {
+    if (sock.data?.user?.id !== user.id) continue;
+    for (const rid of [...(sock.data.rooms || [])]) {
+      if (rid !== room.id) await leaveRoom(sock, rid);
+    }
+    await joinRoom(sock, room.id);
+  }
+  await broadcastRoomPresence(room.id);
   io.to(`room:${room.id}`).emit('library:changed', { memberJoined: true });
   io.to(`room:${room.id}`).emit('room:changed', { roomId: room.id });
   return { roomId: room.id, roomName: room.name };
@@ -783,6 +797,7 @@ io.use(async (socket, next) => {
     if (!user) return next(new Error('unauthorized'));
     socket.data.user = user;
     socket.data.books = new Set();
+    socket.data.rooms = new Set();
     next();
   } catch (err) {
     next(new Error('auth failed'));
@@ -814,8 +829,56 @@ async function broadcastPresence(bookId) {
   io.to(`book:${bookId}`).emit('presence', { bookId, users });
 }
 
+/** 书房内当前在线的用户 id（只要有任意一个已连接的 socket 在 room:<id> 里就算在线） */
+function onlineUserIdsInRoom(roomId) {
+  const seen = new Set();
+  const room = io.sockets.adapter.rooms.get(`room:${roomId}`);
+  if (!room) return [];
+  for (const sid of room) {
+    const s = io.sockets.sockets.get(sid);
+    const uid = s?.data?.user?.id;
+    if (uid) seen.add(uid);
+  }
+  return [...seen];
+}
+
+async function broadcastRoomPresence(roomId) {
+  io.to(`room:${roomId}`).emit('room:presence', { roomId, onlineUserIds: onlineUserIdsInRoom(roomId) });
+}
+
+/** 把某个 socket 加入书房频道并广播在线状态（重复调用安全） */
+async function joinRoom(socket, roomId) {
+  if (!roomId) return;
+  if (!socket.data.rooms) socket.data.rooms = new Set();
+  const key = `room:${roomId}`;
+  if (socket.rooms.has(key)) {
+    socket.data.rooms.add(roomId);
+    return;
+  }
+  socket.join(key);
+  socket.data.rooms.add(roomId);
+  await broadcastRoomPresence(roomId);
+}
+
+async function leaveRoom(socket, roomId) {
+  if (!roomId) return;
+  socket.leave(`room:${roomId}`);
+  socket.data.rooms?.delete(roomId);
+  await broadcastRoomPresence(roomId);
+}
+
 io.on('connection', (socket) => {
   const user = socket.data.user;
+
+  // 一连上就订阅自己所在的书房，书架 /「我的」页面即可实时看到谁在线
+  (async () => {
+    try {
+      const room = await getMembership(user.id);
+      if (room) await joinRoom(socket, room.id);
+    } catch (err) {
+      console.error('[socket] auto join room', err?.message || err);
+    }
+  })();
 
   socket.on('book:join', async ({ bookId } = {}, ack) => {
     try {
@@ -824,7 +887,7 @@ io.on('connection', (socket) => {
       socket.join(`book:${book.id}`);
       socket.data.books.add(book.id);
       // 让本人也订阅书房书库变更
-      socket.join(`room:${book.room_id}`);
+      await joinRoom(socket, book.room_id);
       await broadcastPresence(book.id);
       ack?.({ ok: true, users: await presenceFor(book.id) });
     } catch (err) {
@@ -867,7 +930,11 @@ io.on('connection', (socket) => {
   socket.on('room:join', async () => {
     try {
       const room = await getMembership(user.id);
-      if (room) socket.join(`room:${room.id}`);
+      if (!room) return;
+      for (const rid of [...(socket.data.rooms || [])]) {
+        if (rid !== room.id) await leaveRoom(socket, rid);
+      }
+      await joinRoom(socket, room.id);
     } catch (err) {
       console.error('[socket] room:join', err?.message || err);
     }
@@ -876,6 +943,7 @@ io.on('connection', (socket) => {
   socket.on('disconnect', async () => {
     try {
       for (const bookId of socket.data.books) await broadcastPresence(bookId);
+      for (const rid of [...(socket.data.rooms || [])]) await broadcastRoomPresence(rid);
     } catch (err) {
       console.error('[socket] disconnect', err?.message || err);
     }

@@ -171,7 +171,7 @@ function attachContentGestures(
     turn: (dir: 1 | -1) => void;
     toggleChrome: () => void;
     isBlocked: () => boolean;
-    visibleWidth: () => number;
+    visibleBounds: () => { left: number; width: number } | null;
   },
 ) {
   const doc: Document | undefined = contents?.document;
@@ -204,7 +204,7 @@ function attachContentGestures(
     if (!start || e.pointerId !== start.id) return;
     const s = start;
     start = null;
-    if (s.blocked || s.hadSel || h.isBlocked()) return;
+    if (s.hadSel || h.isBlocked()) return;
     try {
       // 正在选字 / 已有选区时不翻页，避免选字抬起手指误触
       if ((win.getSelection()?.toString() || '').trim().length > 0) return;
@@ -215,18 +215,28 @@ function attachContentGestures(
     const dur = now - s.t;
 
     // 1) 横向滑动翻页：左滑下一页，右滑上一页
+    //    从划线/链接/高亮上开始的横滑也算翻页（只有轻点才留给它们自己的点击行为）
     if (dur < 900 && Math.abs(dx) >= 42 && Math.abs(dx) > Math.abs(dy) * 1.25) {
       h.turn(dx < 0 ? 1 : -1);
       return;
     }
-    // 2) 轻点：两侧翻页，中间呼出/收起菜单
+    // 2) 轻点：两侧翻页，中间呼出/收起菜单；点在链接/高亮/按钮上的轻点交给它们自己处理
+    if (s.blocked) return;
     if (dur <= 650 && Math.abs(dx) < 14 && Math.abs(dy) < 14) {
-      // 注意：epub.js 的 iframe 宽度可能远大于可见区域（被外层容器裁切），
-      // 不能用 iframe 的 innerWidth 判区，必须用外层阅读容器的可见宽度。
-      const width = h.visibleWidth() || win.innerWidth || doc.documentElement?.clientWidth || 1;
-      const x = e.clientX;
-      if (x < width * 0.32) h.turn(-1);
-      else if (x > width * 0.68) h.turn(1);
+      // 注意：epub.js 的 iframe 宽度常常是可见宽度的 2 倍甚至更多，且会随翻页
+      // 被容器横向滚动（iframe 的 clientX 可能是 390~780 而不是 0~390）。
+      // 所以必须把 iframe 内坐标换算成外层视口坐标，再和阅读区可见范围比较。
+      let outerX = e.clientX;
+      try {
+        const frame = win.frameElement as HTMLElement | null;
+        if (frame) outerX += frame.getBoundingClientRect().left;
+      } catch {}
+      const bounds = h.visibleBounds();
+      const left = bounds ? bounds.left : 0;
+      const width = bounds?.width || win.innerWidth || doc.documentElement?.clientWidth || 1;
+      const rel = outerX - left;
+      if (rel < width * 0.32) h.turn(-1);
+      else if (rel > width * 0.68) h.turn(1);
       else h.toggleChrome();
     }
   };
@@ -294,7 +304,7 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
   const [partnerOnline, setPartnerOnline] = useState(false);
   const [pdfPage, setPdfPage] = useState(1);
   const [pdfTotal, setPdfTotal] = useState(0);
-  const [chromeHidden, setChromeHidden] = useState(false);
+  const [menusOpen, setMenusOpen] = useState(false);
 
   const hostRef = useRef<HTMLDivElement>(null);
   const epubBookRef = useRef<any>(null);
@@ -351,9 +361,9 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
     api(`/api/books/${bookId}/opened`, { body: {} }).catch(() => {});
   }, [bookId]);
 
-  // 换书时恢复菜单显示
+  // 换书时回到沉浸阅读（只保留底部进度与章节，轻点中间再呼出菜单）
   useEffect(() => {
-    setChromeHidden(false);
+    setMenusOpen(false);
     atStartRef.current = false;
     atEndRef.current = false;
   }, [bookId]);
@@ -517,7 +527,7 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
   }, [book?.format, pdfStep, showToast]);
 
   const toggleChrome = useCallback(() => {
-    setChromeHidden((v) => !v);
+    setMenusOpen((v) => !v);
   }, []);
 
   turnPageRef.current = turnPage;
@@ -655,7 +665,12 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
         turn: (dir) => turnPageRef.current(dir),
         toggleChrome: () => toggleChromeRef.current(),
         isBlocked: () => blockedRef.current || Date.now() < ignoreTapUntilRef.current,
-        visibleWidth: () => hostRef.current?.clientWidth || 0,
+        visibleBounds: () => {
+          const el = hostRef.current;
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { left: r.left, width: r.width };
+        },
       });
     });
 
@@ -695,7 +710,7 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
         selectionContentsRef.current = contents;
         // 选字结束后短暂忽略手势，避免松手瞬间被当成轻点翻页
         ignoreTapUntilRef.current = Date.now() + 450;
-        setChromeHidden(false);
+        setMenusOpen(true);
         setSelection({ cfiRange, text: text.slice(0, 320) });
         setPanel('none');
       } catch {}
@@ -897,13 +912,13 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
         turnPage(-1);
       } else if (e.key === 'Escape') {
         if (selection) cancelSelection();
-        else if (chromeHidden) setChromeHidden(false);
+        else if (menusOpen) setMenusOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [panel, selection, chromeHidden, turnPage]);
+  }, [panel, selection, menusOpen, turnPage]);
 
   const toggleBookmark = async () => {
     if (!book) return;
@@ -1007,23 +1022,23 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
     '--r-soft': theme.soft,
   } as React.CSSProperties;
 
-  // 菜单收起时，上下空白边缘同样支持“两侧翻页 / 中间呼出菜单”（EPUB 正文在 iframe 内，点不到外层）
-  const chromeOff = chromeHidden && panel === 'none' && !selection;
+  // 菜单收起时，底部进度条区域同样支持“两侧翻页 / 中间呼出菜单”（EPUB 正文在 iframe 内，点不到外层）
+  const menusVisible = menusOpen || Boolean(selection);
   const onReaderPointerUp = (e: React.PointerEvent) => {
-    if (!chromeOff) return;
+    if (menusVisible || panel !== 'none') return;
     const t = e.target as HTMLElement | null;
-    if (t && typeof t.closest === 'function' && t.closest('.reader-body, button, .sel-bar, .follow-banner')) return;
+    if (t && typeof t.closest === 'function' && t.closest('.reader-body, button, .sel-bar, .follow-banner, .sheet-mask, .sheet')) return;
     const inner = e.currentTarget.querySelector('.reader-inner') as HTMLElement | null;
     if (!inner) return;
     const rect = inner.getBoundingClientRect();
     const x = (e.clientX - rect.left) / Math.max(1, rect.width);
     if (x < 0.32) turnPage(-1);
     else if (x > 0.68) turnPage(1);
-    else setChromeHidden(false);
+    else setMenusOpen(true);
   };
 
   return (
-    <div className={`reader ${chromeOff ? 'chrome-hidden' : ''}`} style={cssVars} onPointerUp={onReaderPointerUp}>
+    <div className={`reader ${menusVisible ? 'menus-open' : 'menus-closed'}`} style={cssVars} onPointerUp={onReaderPointerUp}>
       <div className="reader-inner">
         <header className="reader-top">
           <button className="icon-btn" onClick={closeReader} aria-label="返回书架">
@@ -1126,11 +1141,11 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
                 onKeyUp={commitSlider}
               />
             </div>
-            {partner && partner.percent != null && (
+            {partner && (
               <div className="progress-legend">
                 <span className="legend-me">我 {pctText}%</span>
                 <span className="legend-partner">
-                  {partnerName} {Math.round(partner.percent * 100)}%
+                  {partnerName} {Math.round((partner.percent ?? 0) * 100)}%
                 </span>
               </div>
             )}

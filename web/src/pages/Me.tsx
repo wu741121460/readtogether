@@ -68,6 +68,7 @@ export function MePage({
   const [roomError, setRoomError] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
+  const [onlineIds, setOnlineIds] = useState<string[]>([]);
 
   const reload = useCallback(async () => {
     try {
@@ -78,6 +79,7 @@ export function MePage({
       }
       setRoom(data.room);
       setBookCount(data.books.length);
+      setOnlineIds(data.room.onlineUserIds || []);
     } catch (err: any) {
       if (err.status === 401) onLogout();
     }
@@ -92,10 +94,15 @@ export function MePage({
     const onChange = () => void reload();
     s.on('room:changed', onChange);
     s.on('library:changed', onChange);
+    const onPresence = (d: { roomId?: string; onlineUserIds?: string[] }) => {
+      if (d && Array.isArray(d.onlineUserIds)) setOnlineIds(d.onlineUserIds);
+    };
+    s.on('room:presence', onPresence);
     return () => {
       s.off('connect', onConnect);
       s.off('room:changed', onChange);
       s.off('library:changed', onChange);
+      s.off('room:presence', onPresence);
     };
   }, [reload]);
 
@@ -223,6 +230,7 @@ export function MePage({
       setCreateMode(false);
       setJoinCode('');
       setRoomError('');
+      getSocket().emit('room:join');
       await reload();
       await onRefreshRoom();
       onSwitchTab('shelf');
@@ -316,12 +324,17 @@ export function MePage({
               <div className="room-current-main">
                 <div className="room-current-name">{room.name}</div>
                 <div className="room-members">
-                  {room.members.map((m) => (
-                    <span key={m.id} className="room-member">
-                      <Avatar name={m.displayName} variant={m.id === user.id ? 'me' : 'partner'} tone={m.avatarColor} size={24} />
-                      <span>{m.id === user.id ? user.displayName : m.displayName}{m.id === user.id ? '（我）' : ''}</span>
-                    </span>
-                  ))}
+                  {room.members.map((m) => {
+                    const isOnline = m.id === user.id || onlineIds.includes(m.id);
+                    return (
+                      <span key={m.id} className="room-member">
+                        <Avatar name={m.displayName} variant={m.id === user.id ? 'me' : 'partner'} tone={m.avatarColor} size={24} />
+                        <span>{m.id === user.id ? user.displayName : m.displayName}{m.id === user.id ? '（我）' : ''}</span>
+                        <span className={`room-online-dot ${isOnline ? 'online' : ''}`} aria-hidden="true" />
+                        <span className={`room-member-status ${isOnline ? 'online' : ''}`}>{isOnline ? '在线' : '离线'}</span>
+                      </span>
+                    );
+                  })}
                   {!partner && <span className="room-member room-member-empty">等待另一位加入</span>}
                 </div>
               </div>
