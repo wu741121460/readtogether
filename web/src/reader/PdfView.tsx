@@ -10,12 +10,14 @@ export function PdfView({
   onLoaded,
   onPrev,
   onNext,
+  onToggleChrome,
 }: {
   url: string;
   page: number;
   onLoaded: (total: number) => void;
   onPrev: () => void;
   onNext: () => void;
+  onToggleChrome?: () => void;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -24,6 +26,7 @@ export function PdfView({
   const [total, setTotal] = useState(0);
   const [error, setError] = useState('');
   const touchStart = useRef<{ x: number; y: number } | null>(null);
+  const skipClickUntil = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -101,10 +104,18 @@ export function PdfView({
         const t = e.changedTouches[0];
         const dx = t.clientX - s.x;
         const dy = t.clientY - s.y;
-        if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy)) {
+        if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+          skipClickUntil.current = Date.now() + 400;
           if (dx < 0) onNext();
           else onPrev();
         }
+      }}
+      onClick={(e) => {
+        if (Date.now() < skipClickUntil.current) return;
+        const t = e.target as Element | null;
+        // 两侧热区按钮自己处理翻页；中间点按呼出/收起上下菜单（同微信读书）
+        if (t && typeof (t as any).closest === 'function' && (t as any).closest('.pdf-zone')) return;
+        onToggleChrome?.();
       }}
     >
       {error ? (

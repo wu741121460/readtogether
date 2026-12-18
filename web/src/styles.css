@@ -427,9 +427,16 @@ img { -webkit-user-drag: none; }
 .reader-body { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .epub-host { position: absolute; inset: 0; }
 
+/* 沉浸阅读：轻点中间收起 / 呼出上下菜单（类似微信读书），版面不重排 */
+.reader-top, .reader-foot { transition: opacity 0.22s ease, transform 0.22s ease; }
+.reader.chrome-hidden .reader-top { opacity: 0; transform: translateY(-16px); pointer-events: none; }
+.reader.chrome-hidden .reader-foot { opacity: 0; transform: translateY(20px); pointer-events: none; }
+.reader.chrome-hidden .follow-pause { opacity: 0; pointer-events: none; }
+.reader.chrome-hidden .reader-toast { bottom: 40px; }
+
 .pdf-host { position: absolute; inset: 0; overflow: auto; display: flex; justify-content: center; align-items: flex-start; padding: 4px 0 8px; background: var(--r-soft); }
 .pdf-canvas { box-shadow: 0 4px 18px rgba(0, 0, 0, 0.16); background: #fff; display: block; }
-.pdf-zone { position: absolute; top: 0; bottom: 0; width: 26%; }
+.pdf-zone { position: absolute; top: 0; bottom: 0; width: 32%; }
 .pdf-zone.left { left: 0; }
 .pdf-zone.right { right: 0; }
 .pdf-page-chip { position: absolute; right: 10px; bottom: 8px; font-size: 10.5px; padding: 3px 8px; border-radius: 999px; background: rgba(30, 25, 20, 0.55); color: #fff; pointer-events: none; }

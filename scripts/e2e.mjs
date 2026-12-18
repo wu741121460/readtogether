@@ -603,6 +603,104 @@ async function main() {
     await sleep(900);
     await shot(lin.session, '13-desktop-shelf.png');
 
+    /* ---------- 19. 阅读手势：轻点两侧 / 中间菜单 / 滑动 / 键盘 ---------- */
+    console.log('19) 阅读手势（轻点两侧翻页、中间呼出菜单、滑动、键盘）');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, lin.session);
+    await ev(lin.session, `location.hash = '#/book/${EPUB}'`);
+    await waitFor(lin.session, `window.__rt && window.__rt.isReady && window.__rt.isReady()`, { label: '手势测试就绪' });
+    await sleep(700);
+    await ev(lin.session, `window.__rt.rendition.display('text/ch001.xhtml').then(() => true)`);
+    await sleep(1000);
+
+    const cfi = () => ev(lin.session, `window.__rt.preciseCfi()`);
+    const gesture = (downX, downY, upX, upY) => ev(lin.session, `(() => {
+      const rt = window.__rt;
+      const cs = rt.rendition.getContents();
+      const c = cs[cs.length - 1];
+      const doc = c.document, win = c.window;
+      const mk = (type, x, y) => new win.PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 21, pointerType: 'touch', isPrimary: true, button: 0 });
+      const target = doc.body || doc.documentElement;
+      target.dispatchEvent(mk('pointerdown', ${downX}, ${downY}));
+      target.dispatchEvent(mk('pointerup', ${upX}, ${upY}));
+      return true;
+    })()`);
+
+    const g0 = await cfi();
+    await gesture(340, 320, 340, 320);          // 轻点右侧 → 下一页
+    await sleep(900);
+    const gRight = await cfi();
+    await gesture(40, 320, 40, 320);            // 轻点左侧 → 上一页
+    await sleep(900);
+    const gLeftBack = await cfi();
+    await gesture(330, 320, 70, 320);           // 左滑 → 下一页
+    await sleep(900);
+    const gSwipe = await cfi();
+    await gesture(70, 320, 330, 320);           // 右滑 → 上一页
+    await sleep(900);
+    const gSwipeBack = await cfi();
+
+    // 中间轻点：收起菜单 → 沉浸阅读；再点恢复
+    await gesture(195, 320, 195, 320);
+    await sleep(500);
+    const chromeHiddenAfterTap = await ev(lin.session, `document.querySelector('.reader').classList.contains('chrome-hidden') && getComputedStyle(document.querySelector('.reader-top')).opacity === '0'`);
+    await shot(lin.session, '26-reader-immersive.png');
+    await gesture(195, 320, 195, 320);
+    await sleep(500);
+    const chromeShownAfterTap = await ev(lin.session, `!document.querySelector('.reader').classList.contains('chrome-hidden') && getComputedStyle(document.querySelector('.reader-top')).opacity === '1'`);
+
+    // 键盘：主文档 → 下一页；iframe 内 → 上一页
+    await ev(lin.session, `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })); true`);
+    await sleep(900);
+    const gKeyRight = await cfi();
+    await ev(lin.session, `(() => { const cs = window.__rt.rendition.getContents(); const c = cs[cs.length - 1]; (c.document.body || c.document.documentElement).dispatchEvent(new c.window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true })); return true; })()`);
+    await sleep(900);
+    const gKeyBack = await cfi();
+
+    // PDF：中间点按收起/恢复菜单、两侧热区翻页
+    await ev(lin.session, `location.hash = '#/book/${PDF}'`);
+    await waitFor(lin.session, `(() => { const c = document.querySelector('.pdf-canvas'); return c && c.width > 0 && document.querySelector('.pdf-page-chip'); })()`, { label: '手势测试 PDF 渲染' });
+    await sleep(600);
+    const pdfBefore = await ev(lin.session, `document.querySelector('.pdf-page-chip').innerText.trim()`);
+    await ev(lin.session, `document.querySelector('.pdf-canvas').click()`);
+    await sleep(450);
+    const pdfChromeHidden = await ev(lin.session, `document.querySelector('.reader').classList.contains('chrome-hidden')`);
+    await ev(lin.session, `document.querySelector('.pdf-canvas').click()`);
+    await sleep(450);
+    const pdfChromeShown = await ev(lin.session, `!document.querySelector('.reader').classList.contains('chrome-hidden')`);
+    await ev(lin.session, `document.querySelector('.pdf-zone.right').click()`);
+    await sleep(900);
+    const pdfAfterRight = await ev(lin.session, `document.querySelector('.pdf-page-chip').innerText.trim()`);
+    await ev(lin.session, `document.querySelector('.pdf-zone.left').click()`);
+    await sleep(900);
+    const pdfAfterLeft = await ev(lin.session, `document.querySelector('.pdf-page-chip').innerText.trim()`);
+    const pnum = (s) => Number(String(s || '').split('/')[0].trim());
+
+    results.gestures = {
+      tapRight: gRight !== g0,
+      tapLeftBack: gLeftBack === g0,
+      swipeNext: gSwipe === gRight,
+      swipeBack: gSwipeBack === g0,
+      chromeHiddenAfterTap,
+      chromeShownAfterTap,
+      keyNext: gKeyRight === gRight,
+      keyBack: gKeyBack === g0,
+      pdfBefore,
+      pdfAfterRight,
+      pdfAfterLeft,
+      pdfChromeHidden,
+      pdfChromeShown,
+    };
+    results.gestures.ok = results.gestures.tapRight
+      && results.gestures.tapLeftBack
+      && results.gestures.swipeNext
+      && results.gestures.swipeBack
+      && chromeHiddenAfterTap && chromeShownAfterTap
+      && results.gestures.keyNext && results.gestures.keyBack
+      && pdfChromeHidden && pdfChromeShown
+      && pnum(pdfAfterRight) === pnum(pdfBefore) + 1
+      && pnum(pdfAfterLeft) === pnum(pdfBefore);
+    console.log('  阅读手势:', results.gestures.ok ? '通过 ✓' : '未通过 ✗', results.gestures);
+
     fs.writeFileSync(path.join(SHOTS, 'e2e-results.json'), JSON.stringify(results, null, 2));
     console.log('\n===== 结果汇总 =====');
     console.log(JSON.stringify(results, null, 2));

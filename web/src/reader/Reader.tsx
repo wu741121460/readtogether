@@ -129,6 +129,10 @@ function styleDoc(doc: Document, s: ReaderSettings) {
       : '"PingFang SC","Noto Sans SC","Microsoft YaHei","Heiti SC",sans-serif';
   html.style.setProperty('background', t.bg, 'important');
   body.style.setProperty('background', t.bg, 'important');
+  // 横向手势交给阅读器识别翻页（否则移动端浏览器会把横滑当成滚动而 pointercancel）
+  html.style.setProperty('touch-action', 'pan-y', 'important');
+  body.style.setProperty('touch-action', 'pan-y', 'important');
+  html.style.setProperty('-webkit-tap-highlight-color', 'transparent', 'important');
   body.style.setProperty('color', t.ink, 'important');
   body.style.setProperty('font-family', fontStack, 'important');
   body.style.setProperty('font-size', `${s.fontSize}px`, 'important');
@@ -151,6 +155,116 @@ function styleDoc(doc: Document, s: ReaderSettings) {
     ::selection { background: ${s.theme === 'dark' ? 'rgba(224,138,99,.35)' : 'rgba(180,84,50,.22)'}; }
     svg.rt-hl { cursor: pointer; }
   `;
+}
+
+/**
+ * 给 EPUB 的每个 iframe 文档绑定手势（参考微信读书）：
+ * - 轻点左侧 32% / 右侧 32%：上一页 / 下一页
+ * - 轻点中间 36%：呼出 / 收起上下菜单
+ * - 左右滑动：左滑下一页、右滑上一页
+ * - 滚轮 / 方向键 / 空格：翻页（桌面端）
+ * 注意：epub 正文渲染在 iframe 里，事件不会冒泡到外层，因此必须绑在 iframe document 上。
+ */
+function attachContentGestures(
+  contents: any,
+  h: {
+    turn: (dir: 1 | -1) => void;
+    toggleChrome: () => void;
+    isBlocked: () => boolean;
+    visibleWidth: () => number;
+  },
+) {
+  const doc: Document | undefined = contents?.document;
+  const win: Window | undefined = contents?.window;
+  if (!doc || !win) return;
+  if ((doc as any).__rtGestureBound) return;
+  (doc as any).__rtGestureBound = true;
+
+  let start: { x: number; y: number; t: number; id: number; hadSel: boolean; blocked: boolean } | null = null;
+
+  const onDown = (e: PointerEvent) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.isPrimary === false) return;
+    const target = e.target as Element | null;
+    let blocked = false;
+    try {
+      blocked = Boolean(
+        target && typeof (target as any).closest === 'function' &&
+        (target as any).closest('a, button, input, select, textarea, label, svg.rt-hl, svg.rt-ul'),
+      );
+    } catch {}
+    let hadSel = false;
+    try {
+      hadSel = (win.getSelection()?.toString() || '').trim().length > 0;
+    } catch {}
+    start = { x: e.clientX, y: e.clientY, t: Date.now(), id: e.pointerId, hadSel, blocked };
+  };
+
+  const onUp = (e: PointerEvent) => {
+    if (!start || e.pointerId !== start.id) return;
+    const s = start;
+    start = null;
+    if (s.blocked || s.hadSel || h.isBlocked()) return;
+    try {
+      // 正在选字 / 已有选区时不翻页，避免选字抬起手指误触
+      if ((win.getSelection()?.toString() || '').trim().length > 0) return;
+    } catch {}
+    const now = Date.now();
+    const dx = e.clientX - s.x;
+    const dy = e.clientY - s.y;
+    const dur = now - s.t;
+
+    // 1) 横向滑动翻页：左滑下一页，右滑上一页
+    if (dur < 900 && Math.abs(dx) >= 42 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+      h.turn(dx < 0 ? 1 : -1);
+      return;
+    }
+    // 2) 轻点：两侧翻页，中间呼出/收起菜单
+    if (dur <= 650 && Math.abs(dx) < 14 && Math.abs(dy) < 14) {
+      // 注意：epub.js 的 iframe 宽度可能远大于可见区域（被外层容器裁切），
+      // 不能用 iframe 的 innerWidth 判区，必须用外层阅读容器的可见宽度。
+      const width = h.visibleWidth() || win.innerWidth || doc.documentElement?.clientWidth || 1;
+      const x = e.clientX;
+      if (x < width * 0.32) h.turn(-1);
+      else if (x > width * 0.68) h.turn(1);
+      else h.toggleChrome();
+    }
+  };
+
+  const onCancel = () => {
+    start = null;
+  };
+
+  // 桌面端滚轮翻页（节流，避免一次滚动翻多页）
+  let wheelAt = 0;
+  const onWheel = (e: WheelEvent) => {
+    if (h.isBlocked()) return;
+    const now = Date.now();
+    if (now - wheelAt < 480) return;
+    const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    if (Math.abs(d) < 18) return;
+    wheelAt = now;
+    h.turn(d > 0 ? 1 : -1);
+  };
+
+  const onKey = (e: KeyboardEvent) => {
+    if (h.isBlocked()) return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
+      e.preventDefault();
+      h.turn(1);
+    } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      e.preventDefault();
+      h.turn(-1);
+    }
+  };
+
+  doc.addEventListener('pointerdown', onDown, true);
+  doc.addEventListener('pointerup', onUp, true);
+  doc.addEventListener('pointercancel', onCancel, true);
+  doc.addEventListener('wheel', onWheel, { passive: true });
+  doc.addEventListener('keydown', onKey);
 }
 
 export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onClose: () => void }) {
@@ -180,6 +294,7 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
   const [partnerOnline, setPartnerOnline] = useState(false);
   const [pdfPage, setPdfPage] = useState(1);
   const [pdfTotal, setPdfTotal] = useState(0);
+  const [chromeHidden, setChromeHidden] = useState(false);
 
   const hostRef = useRef<HTMLDivElement>(null);
   const epubBookRef = useRef<any>(null);
@@ -199,6 +314,13 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
   const pdfPageRef = useRef(1);
   const toastTimer = useRef<number | undefined>(undefined);
   const applyRemoteRef = useRef<(location: string, percent?: number | null) => void>(() => {});
+  const turnPageRef = useRef<(dir: 1 | -1) => void>(() => {});
+  const toggleChromeRef = useRef<() => void>(() => {});
+  const atStartRef = useRef(false);
+  const atEndRef = useRef(false);
+  const ignoreTapUntilRef = useRef(0);
+  const blockedRef = useRef(false);
+  blockedRef.current = panel !== 'none' || Boolean(selection);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -227,6 +349,13 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
   // 打开即静默记录“最近打开”（只影响我自己书架的排序，不广播、不带动对方）
   useEffect(() => {
     api(`/api/books/${bookId}/opened`, { body: {} }).catch(() => {});
+  }, [bookId]);
+
+  // 换书时恢复菜单显示
+  useEffect(() => {
+    setChromeHidden(false);
+    atStartRef.current = false;
+    atEndRef.current = false;
   }, [bookId]);
 
   const refreshAnnotations = useCallback(async () => {
@@ -363,6 +492,37 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
     emitSync(`pdf:${next}`, pct);
   }, [emitSync]);
 
+  /** 翻页统一入口：EPUB 走 epub.js 队列（连续轻点会自动排队），PDF 走按页步进 */
+  const turnPage = useCallback((dir: 1 | -1) => {
+    if (book?.format === 'pdf') {
+      pdfStep(dir);
+      return;
+    }
+    const rendition = renditionRef.current;
+    if (!rendition || !readyRef.current) return;
+    if (dir > 0 && atEndRef.current) {
+      showToast('已经是最后一页了');
+      return;
+    }
+    if (dir < 0 && atStartRef.current) {
+      showToast('已经是第一页了');
+      return;
+    }
+    try {
+      const p = dir > 0 ? rendition.next() : rendition.prev();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch {
+      /* 翻页失败忽略，下一次点击会重试 */
+    }
+  }, [book?.format, pdfStep, showToast]);
+
+  const toggleChrome = useCallback(() => {
+    setChromeHidden((v) => !v);
+  }, []);
+
+  turnPageRef.current = turnPage;
+  toggleChromeRef.current = toggleChrome;
+
   const pdfGoTo = useCallback((page: number, sync: boolean) => {
     const total = pdfTotalRef.current || 0;
     const next = Math.max(1, Math.min(total || page, page));
@@ -476,6 +636,7 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
       isReady: () => readyRef.current,
       getAnnotations: () => annotationsRef.current,
       preciseCfi: () => preciseVisibleCfi(renditionRef.current),
+      turn: (d: number) => turnPageRef.current(d < 0 ? -1 : 1),
       debugState: () => ({
         busy: applyingBusyRef.current,
         pending: pendingRemoteRef.current,
@@ -490,6 +651,12 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
       try {
         styleDoc(contents.document, settingsRef.current);
       } catch {}
+      attachContentGestures(contents, {
+        turn: (dir) => turnPageRef.current(dir),
+        toggleChrome: () => toggleChromeRef.current(),
+        isBlocked: () => blockedRef.current || Date.now() < ignoreTapUntilRef.current,
+        visibleWidth: () => hostRef.current?.clientWidth || 0,
+      });
     });
 
     rendition.on('relocated', (location: any) => {
@@ -503,6 +670,8 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
         } catch {}
       }
       const atEnd = Boolean(location?.atEnd);
+      atStartRef.current = Boolean(location?.atStart);
+      atEndRef.current = atEnd;
       let pctVal = typeof p === 'number' && Number.isFinite(p) ? p : 0;
       // 到达最后一页（epub.js 的 atEnd）时进度直接记 100%，并盖“已读完”标记
       if (atEnd) {
@@ -524,6 +693,9 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
         const text = (contents.window.getSelection()?.toString() || '').trim();
         if (!text) return;
         selectionContentsRef.current = contents;
+        // 选字结束后短暂忽略手势，避免松手瞬间被当成轻点翻页
+        ignoreTapUntilRef.current = Date.now() + 450;
+        setChromeHidden(false);
         setSelection({ cfiRange, text: text.slice(0, 320) });
         setPanel('none');
       } catch {}
@@ -707,6 +879,32 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
     setSelection(null);
   };
 
+  // 键盘翻页（桌面端）：←/PageUp 上一页，→/PageDown/空格 下一页，Esc 关闭面板或选区
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      const tag = t?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t?.isContentEditable) return;
+      if (panel !== 'none') {
+        if (e.key === 'Escape') setPanel('none');
+        return;
+      }
+      if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
+        e.preventDefault();
+        turnPage(1);
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault();
+        turnPage(-1);
+      } else if (e.key === 'Escape') {
+        if (selection) cancelSelection();
+        else if (chromeHidden) setChromeHidden(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panel, selection, chromeHidden, turnPage]);
+
   const toggleBookmark = async () => {
     if (!book) return;
     const isPdf = book.format === 'pdf';
@@ -809,8 +1007,23 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
     '--r-soft': theme.soft,
   } as React.CSSProperties;
 
+  // 菜单收起时，上下空白边缘同样支持“两侧翻页 / 中间呼出菜单”（EPUB 正文在 iframe 内，点不到外层）
+  const chromeOff = chromeHidden && panel === 'none' && !selection;
+  const onReaderPointerUp = (e: React.PointerEvent) => {
+    if (!chromeOff) return;
+    const t = e.target as HTMLElement | null;
+    if (t && typeof t.closest === 'function' && t.closest('.reader-body, button, .sel-bar, .follow-banner')) return;
+    const inner = e.currentTarget.querySelector('.reader-inner') as HTMLElement | null;
+    if (!inner) return;
+    const rect = inner.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / Math.max(1, rect.width);
+    if (x < 0.32) turnPage(-1);
+    else if (x > 0.68) turnPage(1);
+    else setChromeHidden(false);
+  };
+
   return (
-    <div className="reader" style={cssVars}>
+    <div className={`reader ${chromeOff ? 'chrome-hidden' : ''}`} style={cssVars} onPointerUp={onReaderPointerUp}>
       <div className="reader-inner">
         <header className="reader-top">
           <button className="icon-btn" onClick={closeReader} aria-label="返回书架">
@@ -838,6 +1051,7 @@ export function Reader({ bookId, me, onClose }: { bookId: string; me: User; onCl
               }}
               onPrev={() => pdfStep(-1)}
               onNext={() => pdfStep(1)}
+              onToggleChrome={toggleChrome}
             />
           )}
 
