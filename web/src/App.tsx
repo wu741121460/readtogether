@@ -5,6 +5,7 @@ import type { User } from './types';
 import { AuthPage } from './pages/Auth';
 import { GatePage } from './pages/Gate';
 import { HomePage } from './pages/Home';
+import { WatchPage } from './pages/Watch';
 import { Reader } from './reader/Reader';
 
 function parseHash(): string | null {
@@ -12,13 +13,21 @@ function parseHash(): string | null {
   return m ? m[1] : null;
 }
 
+function parseWatchHash(): boolean {
+  return /^#\/watch(\/|$|\?)/.test(window.location.hash);
+}
+
 export default function App() {
   const [me, setMe] = useState<User | null | undefined>(undefined);
   const [hasRoom, setHasRoom] = useState<boolean | null>(null);
   const [bookId, setBookId] = useState<string | null>(parseHash());
+  const [watchOpen, setWatchOpen] = useState<boolean>(parseWatchHash());
 
   useEffect(() => {
-    const onHash = () => setBookId(parseHash());
+    const onHash = () => {
+      setBookId(parseHash());
+      setWatchOpen(parseWatchHash());
+    };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -70,6 +79,12 @@ export default function App() {
     // 回到书架时刷新进度
     setBookId(null);
   };
+  const openWatch = () => {
+    window.location.hash = '#/watch';
+  };
+  const closeWatch = () => {
+    window.location.hash = '#/';
+  };
 
   if (me === undefined) {
     return (
@@ -102,11 +117,13 @@ export default function App() {
           user={me}
           onUserChange={setMe}
           onOpenBook={openBook}
+          onOpenWatch={openWatch}
           onLogout={onLogout}
           onNoRoom={() => setHasRoom(false)}
           onRefreshRoom={checkRoom}
         />
       )}
+      {hasRoom && !bookId && watchOpen && <WatchPage user={me} onBack={closeWatch} />}
     </div>
   );
 }

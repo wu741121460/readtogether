@@ -24,6 +24,7 @@ import {
 } from './auth.js';
 import { parseEpub } from './epubMeta.js';
 import { buildEpubFromText } from './txt2epub.js';
+import { registerWatch } from './watch.js';
 
 const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
 await app.register(fastifyCookie);
@@ -949,6 +950,9 @@ io.on('connection', (socket) => {
     }
   });
 });
+
+// 一起看视频：片库代理、观看状态同步、聊天（挂在同一书房房间下）
+registerWatch({ app, io, requireUser, getMembership, newId });
 
 app.listen({ port: PORT, host: '0.0.0.0' }).then(() => {
   console.log(`[readtogether] listening on http://localhost:${PORT}  (db=${DB_KIND}, storage=${STORAGE_KIND}, demo=${DEMO_MODE})`);

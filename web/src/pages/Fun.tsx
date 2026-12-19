@@ -1,15 +1,9 @@
 import { IconGamepad, IconSpark, IconWatch } from '../ui';
 
-/** 娱乐天地：本版只做入口与占位，后续在同一 Socket.IO 房间上加 game:* / watch:* 事件 */
-export function FunPage() {
+/** 娱乐天地：一起玩游戏（占位）+ 一起看视频（已开放，进入后复用书房连接） */
+export function FunPage({ onOpenWatch }: { onOpenWatch: () => void }) {
   return (
     <div className="fun-page">
-      <header className="fun-head">
-        <div className="eyebrow">娱乐天地</div>
-        <h1 className="page-title">读书累了，<br />换个方式待在一起</h1>
-        <p className="fun-sub">这里会放两个人可以一起玩的轻娱乐。现在先把书读好，它们很快见面。</p>
-      </header>
-
       <section className="fun-card">
         <div className="fun-ico game"><IconGamepad size={26} /></div>
         <div className="fun-info">
@@ -22,21 +16,21 @@ export function FunPage() {
         </div>
       </section>
 
-      <section className="fun-card">
+      <button type="button" className="fun-card fun-card-link" onClick={onOpenWatch} aria-label="进入一起看视频">
         <div className="fun-ico watch"><IconWatch size={26} /></div>
         <div className="fun-info">
           <div className="fun-card-top">
             <h2>一起看视频</h2>
-            <span className="soon-pill">即将开放</span>
+            <span className="open-pill">已开放 · 进入 ›</span>
           </div>
           <p>同步播放、一起吐槽，隔着屏幕也能看同一部片。</p>
           <div className="fun-chips"><span>同步播放</span><span>一起看片</span><span>实时讨论</span></div>
         </div>
-      </section>
+      </button>
 
-      <div className="fun-foot">
+      <div className="fun-foot" title="何当共剪西窗烛，却话巴山夜雨时">
         <IconSpark size={14} />
-        <span>先把书读好，这里很快见面。</span>
+        <span className="fun-sign">西窗烛</span>
       </div>
     </div>
   );

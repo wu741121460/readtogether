@@ -17,6 +17,7 @@ export function HomePage({
   user,
   onUserChange,
   onOpenBook,
+  onOpenWatch,
   onLogout,
   onNoRoom,
   onRefreshRoom,
@@ -24,6 +25,7 @@ export function HomePage({
   user: User;
   onUserChange: (u: User) => void;
   onOpenBook: (bookId: string) => void;
+  onOpenWatch: () => void;
   onLogout: () => void;
   onNoRoom: () => void;
   onRefreshRoom: () => Promise<void> | void;
@@ -34,7 +36,7 @@ export function HomePage({
     <div className="home-page">
       <div className="home-body">
         {tab === 'shelf' && <ShelfPage user={user} onOpenBook={onOpenBook} onNoRoom={onNoRoom} />}
-        {tab === 'fun' && <FunPage />}
+        {tab === 'fun' && <FunPage onOpenWatch={onOpenWatch} />}
         {tab === 'me' && (
           <MePage
             user={user}

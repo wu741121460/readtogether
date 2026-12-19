@@ -1,0 +1,391 @@
+/**
+ * kanju42.com 适配层（片库 / 搜索 / 选集 / 线路 / 取流）。
+ *
+ * 源站是 React SPA，数据全部来自 /v1/* JSON 接口，请求需带 HMAC-SHA256 签名：
+ *   message = METHOD \n path?query \n timestamp \n nonce，密钥写在其前端脚本里。
+ * 这里在服务端复刻签名并做内存缓存，浏览器只和我们自己的 /api/watch/* 通信。
+ *
+ * 取流链路：
+ *   episodes(token) → GET /v1/playback/resolve/{token}?view=compact  （得到 line_options）
+ *     · 官方线路（url_kind=mp4，url=resolve://<ticket>）→ POST /v1/playback/resolve-line {ticket}
+ *     · 第三方线路（url_kind=m3u8，url 已是直链）→ 直接使用
+ * 官方线路返回的是带时效签名的 CDN 地址（x-expires），过期后由服务端重新解析。
+ */
+import crypto from 'node:crypto';
+
+const ORIGIN = 'https://kanju42.com';
+const SIGN_KEY = '557d0e4ae929f438da6bd84412374e6086b8af09b3fed54bf22601d5bf8c54a0';
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
+const CLIENT_HEADERS = {
+  'x-ai-movie-client-name': 'kanju-web',
+  'x-ai-movie-client-version': '1.0.0',
+  'x-ai-movie-build-version': '2026.12',
+  'x-ai-movie-protocol-version': '1',
+};
+const KINDS = new Set(['series', 'movie', 'variety', 'anime']);
+
+export class WatchError extends Error {
+  constructor(message, status = 502) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/* ------------------------------ 签名请求 ------------------------------ */
+
+function sign(pathWithQuery, method, ts, nonce) {
+  const u = new URL(ORIGIN + pathWithQuery);
+  const msg = `${method}\n${u.pathname}${u.search}\n${ts}\n${nonce}`;
+  return crypto.createHmac('sha256', SIGN_KEY).update(msg).digest('hex');
+}
+
+async function upstream(pathWithQuery, { method = 'GET', body, timeout = 15000 } = {}) {
+  const ts = String(Date.now());
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const headers = {
+    'User-Agent': UA,
+    Accept: 'application/json',
+    Origin: ORIGIN,
+    Referer: `${ORIGIN}/`,
+    'X-AI-Movie-Site-Host': 'kanju42.com',
+    'x-ai-movie-timestamp': ts,
+    'x-ai-movie-nonce': nonce,
+    'x-ai-movie-signature': sign(pathWithQuery, method, ts, nonce),
+    ...CLIENT_HEADERS,
+  };
+  let payload;
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const res = await fetch(ORIGIN + pathWithQuery, {
+    method,
+    headers,
+    body: payload,
+    signal: AbortSignal.timeout(timeout),
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  return { status: res.status, data, text };
+}
+
+async function upstreamJson(pathWithQuery, opts = {}) {
+  const attempts = opts.method && opts.method !== 'GET' ? 1 : 2;
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const r = await upstream(pathWithQuery, opts);
+      if (r.status >= 200 && r.status < 300 && r.data) return r.data;
+      // 4xx 不重试；5xx 重试一次
+      lastErr = new WatchError(`源站接口返回 ${r.status}`, r.status >= 500 ? 502 : 502);
+      if (r.status < 500) break;
+    } catch (err) {
+      lastErr = err;
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        lastErr = new WatchError('源站响应超时', 504);
+      }
+    }
+  }
+  throw lastErr || new WatchError('源站接口不可用', 502);
+}
+
+/* ------------------------------ 内存缓存 ------------------------------ */
+
+const store = new Map(); // key -> { exp, value }
+const inflight = new Map(); // key -> Promise（相同请求合并，避免并发穿透）
+
+function cacheGet(key) {
+  const hit = store.get(key);
+  if (!hit) return undefined;
+  if (hit.exp < Date.now()) {
+    store.delete(key);
+    return undefined;
+  }
+  return hit.value;
+}
+
+function cacheSet(key, value, ttlMs) {
+  if (store.size > 400) {
+    // 简单淘汰：清掉最早过期的 60 条
+    const entries = [...store.entries()].sort((a, b) => a[1].exp - b[1].exp).slice(0, 60);
+    for (const [k] of entries) store.delete(k);
+  }
+  store.set(key, { value, exp: Date.now() + ttlMs });
+}
+
+async function cached(key, ttlMs, fn) {
+  const hit = cacheGet(key);
+  if (hit !== undefined) return hit;
+  if (inflight.has(key)) return inflight.get(key);
+  const p = (async () => {
+    try {
+      const value = await fn();
+      cacheSet(key, value, ttlMs);
+      return value;
+    } finally {
+      inflight.delete(key);
+    }
+  })();
+  inflight.set(key, p);
+  return p;
+}
+
+/* ------------------------------ 数据映射 ------------------------------ */
+
+export function normalizePoster(url) {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  if (s.startsWith('//')) return `https:${s}`;
+  if (s.startsWith('http://')) return `https://${s.slice(7)}`;
+  return s;
+}
+
+function normalizeEpisodeCount(card) {
+  const g = Array.isArray(card.playback_groups) ? card.playback_groups[0] : null;
+  const n = Number(g?.episode_count ?? card.episode_count ?? 0);
+  if (Number.isFinite(n) && n > 0) return n;
+  return card.content_kind === 'movie' ? 1 : 0;
+}
+
+export function mapCard(c) {
+  const kind = String(c?.content_kind || '');
+  return {
+    id: String(c?.id || ''),
+    title: String(c?.title || '未命名'),
+    year: c?.year ?? null,
+    kind,
+    remarks: String(c?.remarks || ''),
+    poster: normalizePoster(c?.poster_url),
+    episodes: normalizeEpisodeCount(c),
+    playable: c?.availability ? c.availability.playable !== false && c.availability.state === 'playable' : true,
+  };
+}
+
+function keepCard(card) {
+  if (!card?.id) return;
+  cacheSet(`card:${card.id}`, card, 60 * 60 * 1000);
+}
+
+function findCachedCard(id) {
+  return cacheGet(`card:${id}`) || null;
+}
+
+/* ------------------------------ 片库 / 搜索 ------------------------------ */
+
+export async function getCatalog(kind, page = 1, limit = 24) {
+  const k = KINDS.has(kind) ? kind : 'series';
+  const p = Math.max(1, Math.min(20, Number(page) || 1));
+  const l = Math.max(1, Math.min(30, Number(limit) || 24));
+  return cached(`catalog:${k}:${p}:${l}`, 30 * 60 * 1000, async () => {
+    const data = await upstreamJson(
+      `/v1/browse/catalog?kind=${encodeURIComponent(k)}&sort=heat_desc&page=${p}&limit=${l}`,
+      { timeout: 18000 },
+    );
+    const cards = (data.cards || []).map(mapCard).filter((c) => c.id);
+    cards.forEach(keepCard);
+    return { kind: k, page: p, items: cards, hasMore: cards.length >= l };
+  });
+}
+
+export async function searchCatalog(q) {
+  const query = String(q || '').trim().slice(0, 40);
+  if (!query) return { q: '', items: [] };
+  return cached(`search:${query}`, 3 * 60 * 1000, async () => {
+    const data = await upstreamJson(
+      `/v1/browse/catalog?q=${encodeURIComponent(query)}&limit=24`,
+      { timeout: 18000 },
+    );
+    const cards = (data.cards || []).map(mapCard).filter((c) => c.id);
+    cards.forEach(keepCard);
+    return { q: query, items: cards };
+  });
+}
+
+/* ------------------------------ 选集 ------------------------------ */
+
+export async function getEpisodes(workId) {
+  const id = String(workId || '').trim();
+  if (!id || id.length > 200) throw new WatchError('片目 ID 无效', 400);
+  return cached(`eps:${id}`, 25 * 60 * 1000, async () => {
+    let data;
+    try {
+      data = await upstreamJson(
+        `/v1/catalog/${encodeURIComponent(id)}/episodes?limit=100&offset=0&fallback=default`,
+        { timeout: 30000 },
+      );
+    } catch {
+      // 兜底：个别片目只有 /v1/catalog/{id} 会带出集列表
+      const full = await upstreamJson(`/v1/catalog/${encodeURIComponent(id)}`, { timeout: 60000 });
+      data = full;
+    }
+    const episodes = (data.episodes || [])
+      .filter((e) => e && e.token)
+      .map((e) => ({
+        number: Number(e.number) || 0,
+        title: String(e.title || (Number(e.number) ? `第${e.number}集` : '正片')),
+        token: String(e.token),
+      }))
+      .sort((a, b) => a.number - b.number);
+    if (!episodes.length) throw new WatchError('这部片暂时没有可播放的集', 404);
+    let meta = findCachedCard(id);
+    if (!meta) {
+      // 没有缓存过卡片信息时，再取一次详情补全标题与封面（失败不阻塞选集）
+      try {
+        const d = await upstreamJson(`/v1/catalog/${encodeURIComponent(id)}`, { timeout: 60000 });
+        meta = mapCard(d);
+        keepCard(meta);
+      } catch {
+        meta = { id, title: String(data.title || ''), year: null, kind: String(data.content_kind || ''), remarks: '', poster: '', episodes: episodes.length, playable: true };
+      }
+    }
+    return {
+      id,
+      title: meta.title || String(data.title || '未命名'),
+      year: meta.year ?? null,
+      kind: meta.kind || String(data.content_kind || ''),
+      remarks: meta.remarks || '',
+      poster: meta.poster || '',
+      episodeCount: Math.max(episodes.length, Number(data.episode_count) || 0),
+      episodes,
+    };
+  });
+}
+
+/* ------------------------------ 线路 ------------------------------ */
+
+function lineKeyOf(o) {
+  return `${o.provider_id || 'src'}:${o.play_from || o.id || 'line'}`;
+}
+
+function mapLine(o, i) {
+  const isHls = o.url_kind === 'm3u8' || (typeof o.url === 'string' && /\.m3u8(\?|$)/i.test(o.url));
+  const needsTicket = typeof o.url === 'string' && o.url.startsWith('resolve://');
+  return {
+    key: lineKeyOf(o),
+    label: String(o.label || o.provider_name || `线路 ${i + 1}`),
+    kind: isHls ? 'm3u8' : 'mp4',
+    mode: needsTicket ? 'ticket' : 'direct',
+    ticket: needsTicket ? o.url.slice('resolve://'.length) : '',
+    url: !needsTicket && typeof o.url === 'string' ? o.url : '',
+    selected: !!o.selected,
+    official: !isHls && (needsTicket || /官方|official/i.test(String(o.provider_id || '') + String(o.label || ''))),
+    quality: /4k/i.test(String(o.label)) ? '4K' : /1080/i.test(String(o.label)) ? '1080P' : /720|高清/.test(String(o.label)) ? '高清' : '',
+  };
+}
+
+export async function getLines(episodeToken) {
+  const token = String(episodeToken || '').trim();
+  if (!token || token.length > 400) throw new WatchError('集数标识无效', 400);
+  return cached(`lines:${token}`, 10 * 60 * 1000, async () => {
+    const data = await upstreamJson(
+      `/v1/playback/resolve/${encodeURIComponent(token)}?view=compact`,
+      { timeout: 25000 },
+    );
+    const raw = Array.isArray(data.line_options) ? data.line_options : [];
+    const mapped = raw.map(mapLine).filter((l) => (l.mode === 'ticket' ? l.ticket : l.url));
+    const official = mapped.filter((l) => l.official);
+    const hls = mapped.filter((l) => l.kind === 'm3u8' && l.url);
+    // 官方线路按源站排序（selected 在最前），最多给 3 条；第三方 m3u8 只挑 3 条做备用，避免列表过长
+    const off = [...official].sort((a, b) => Number(b.selected) - Number(a.selected)).slice(0, 3);
+    const alt = hls.slice(0, 3).map((l) => ({ ...l, official: false }));
+    return { token, lines: [...off, ...alt] };
+  });
+}
+
+/** 取可播地址：官方线路走 resolve-line 换带签名 CDN 地址；m3u8 备用线路直接用源站给的直链 */
+export async function resolvePlay(episodeToken, preferredKey) {
+  const token = String(episodeToken || '').trim();
+  const { lines } = await getLines(token);
+  if (!lines.length) throw new WatchError('这部片暂时没有可用的线路', 404);
+  const pick =
+    (preferredKey && lines.find((l) => l.key === preferredKey)) ||
+    lines.find((l) => l.selected) ||
+    lines[0];
+  if (pick.mode === 'direct') {
+    return { url: pick.url, kind: pick.kind, lineKey: pick.key, lineLabel: pick.label, expiresAt: null };
+  }
+  const cacheKey = `play:${pick.ticket}`;
+  const hit = cacheGet(cacheKey);
+  if (hit) return hit;
+  const r = await upstreamJson('/v1/playback/resolve-line?view=compact', {
+    method: 'POST',
+    body: { ticket: pick.ticket },
+    timeout: 30000,
+  });
+  const line = r?.line || {};
+  const url = typeof line.url === 'string' ? line.url : '';
+  if (!url || url.startsWith('resolve://')) throw new WatchError('这条线路暂时解析不出播放地址', 502);
+  let expiresAt = null;
+  try {
+    const exp = Number(new URL(url).searchParams.get('x-expires'));
+    if (Number.isFinite(exp) && exp > 0) expiresAt = exp * 1000;
+  } catch {}
+  const out = {
+    url,
+    kind: /\.m3u8(\?|$)/i.test(url) || line.url_kind === 'm3u8' ? 'm3u8' : 'mp4',
+    lineKey: pick.key,
+    lineLabel: pick.label,
+    expiresAt,
+  };
+  const ttl = expiresAt ? Math.max(30_000, expiresAt - Date.now() - 120_000) : 8 * 60 * 1000;
+  cacheSet(cacheKey, out, ttl);
+  return out;
+}
+
+/* ------------------------------ 封面代理 ------------------------------ */
+
+const IMG_HOSTS = [
+  'baidu.com',
+  'bdimg.com',
+  'bdstatic.com',
+  'doubanio.com',
+  'byteimg.com',
+  'bytecdn.cn',
+  'hdslb.com',
+  'alicdn.com',
+  '126.net',
+  'qpic.cn',
+  'ykimg.com',
+  'bcebos.com',
+  'mmbiz.qpic.cn',
+];
+const imgCache = new Map(); // url -> { buf, type, exp }
+
+export function isAllowedImageUrl(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return IMG_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchImage(raw) {
+  if (!isAllowedImageUrl(raw)) throw new WatchError('不支持的图片地址', 400);
+  const hit = imgCache.get(raw);
+  if (hit && hit.exp > Date.now()) return hit;
+  const res = await fetch(raw, {
+    headers: { 'User-Agent': UA, Accept: 'image/*,*/*;q=0.8', Referer: `${ORIGIN}/` },
+    signal: AbortSignal.timeout(12000),
+    redirect: 'follow',
+  });
+  if (!res.ok) throw new WatchError(`封面源返回 ${res.status}`, 502);
+  const type = String(res.headers.get('content-type') || '').split(';')[0] || 'image/jpeg';
+  if (!type.startsWith('image/')) throw new WatchError('封面源返回的不是图片', 502);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > 4 * 1024 * 1024) throw new WatchError('封面过大', 502);
+  const entry = { buf, type, exp: Date.now() + 12 * 60 * 60 * 1000 };
+  if (imgCache.size > 300) {
+    for (const [k, v] of [...imgCache.entries()].sort((a, b) => a[1].exp - b[1].exp).slice(0, 50)) imgCache.delete(k);
+  }
+  imgCache.set(raw, entry);
+  return entry;
+}

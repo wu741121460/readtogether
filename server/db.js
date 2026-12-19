@@ -107,6 +107,20 @@ CREATE TABLE IF NOT EXISTS annotations (
 );
 CREATE INDEX IF NOT EXISTS idx_annotations_book ON annotations(book_id);
 CREATE INDEX IF NOT EXISTS idx_books_room ON books(room_id);
+CREATE TABLE IF NOT EXISTS watch_state (
+  room_id TEXT PRIMARY KEY,
+  data TEXT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS watch_messages (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watch_messages_room ON watch_messages(room_id, created_at);
 `);
 
     const makeRunner = (client) => ({
@@ -231,6 +245,22 @@ CREATE TABLE IF NOT EXISTS annotations (
 
 CREATE INDEX IF NOT EXISTS idx_annotations_book ON annotations(book_id);
 CREATE INDEX IF NOT EXISTS idx_books_room ON books(room_id);
+
+CREATE TABLE IF NOT EXISTS watch_state (
+  room_id TEXT PRIMARY KEY,
+  data TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS watch_messages (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watch_messages_room ON watch_messages(room_id, created_at);
 `);
 
   /** 轻量迁移：已有旧库时补齐后加的列（SQLite 的 ADD COLUMN 幂等由这里保证） */

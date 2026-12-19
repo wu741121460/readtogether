@@ -1,0 +1,1550 @@
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import Hls from 'hls.js';
+import { api } from '../api';
+import { getSocket } from '../socket';
+import type { Room, User } from '../types';
+
+/* ------------------------------ 类型 ------------------------------ */
+
+interface WatchWork {
+  id: string;
+  title: string;
+  year: number | null;
+  kind: string;
+  remarks: string;
+  poster: string;
+  episodes: number;
+  playable?: boolean;
+}
+
+interface WatchEpisode {
+  number: number;
+  title: string;
+  token: string;
+}
+
+interface WatchLine {
+  key: string;
+  label: string;
+  kind: 'mp4' | 'm3u8';
+  mode: 'ticket' | 'direct';
+  selected?: boolean;
+  official?: boolean;
+  quality?: string;
+}
+
+interface WatchDetail {
+  id: string;
+  title: string;
+  year: number | null;
+  kind: string;
+  remarks: string;
+  poster: string;
+  episodeCount: number;
+  episodes: WatchEpisode[];
+}
+
+interface WatchState {
+  workId: string;
+  title: string;
+  kind: string;
+  year: number | null;
+  poster: string;
+  remarks: string;
+  episodeCount: number;
+  episode: number;
+  episodeTitle: string;
+  episodeToken: string;
+  lineKey: string;
+  lineLabel: string;
+  lineKind: 'mp4' | 'm3u8';
+  url: string;
+  urlExpiresAt: number | null;
+  position: number;
+  playing: boolean;
+  updatedAt: number;
+  rev: number;
+}
+
+interface WatchMessage {
+  id: string;
+  userId: string;
+  displayName: string;
+  text: string;
+  at: number;
+}
+
+interface ChatLine {
+  id: string;
+  kind: 'chat' | 'sys' | 'enter';
+  userId?: string;
+  displayName?: string;
+  text: string;
+  at: number;
+}
+
+type TabKey = 'series' | 'movie' | 'variety' | 'anime';
+type LayoutKey = 'below' | 'side';
+
+const CATS: { key: TabKey; label: string }[] = [
+  { key: 'series', label: '电视剧' },
+  { key: 'movie', label: '电影' },
+  { key: 'variety', label: '综艺' },
+  { key: 'anime', label: '动漫' },
+];
+
+const KIND_LABEL: Record<string, string> = {
+  series: '电视剧',
+  movie: '电影',
+  variety: '综艺',
+  anime: '动漫',
+  short_drama: '短剧',
+  documentary: '纪录片',
+};
+
+const unitOf = (kind: string) => (kind === 'movie' ? '部' : '集');
+const orSans = '···';
+
+/* ------------------------------ 小工具 ------------------------------ */
+
+function fmtTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) sec = 0;
+  const s = Math.floor(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const p2 = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+  return h > 0 ? `${h}:${p2(m)}:${p2(r)}` : `${p2(m)}:${p2(r)}`;
+}
+
+function hm(ts: number): string {
+  const d = new Date(ts);
+  const p2 = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+  return `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+}
+
+function imgUrl(raw: string): string {
+  return raw ? `/api/watch/img?u=${encodeURIComponent(raw)}` : '';
+}
+
+function mediaKeyOf(s: WatchState | null): string {
+  return s && s.url ? `${s.workId}|${s.episodeToken}|${s.lineKey}|${s.url}` : '';
+}
+
+function errText(err: unknown, fallback: string): string {
+  return (err as { message?: string })?.message || fallback;
+}
+
+function metaLine(w: { year?: number | null; kind?: string; remarks?: string; episodes?: number }): string {
+  const parts: string[] = [];
+  if (w.year) parts.push(String(w.year));
+  if (w.kind && KIND_LABEL[w.kind]) parts.push(KIND_LABEL[w.kind]);
+  if (w.remarks) parts.push(w.remarks);
+  else if (w.episodes && w.kind !== 'movie') parts.push(`共 ${w.episodes} 集`);
+  return parts.join(' · ');
+}
+
+/* ------------------------------ 图标 ------------------------------ */
+
+const Svg = ({ children, size = 16 }: { children: ReactNode; size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    {children}
+  </svg>
+);
+const IcoBack = () => <Svg size={15}><path d="M15 5l-7 7 7 7" /></Svg>;
+const IcoPlay = () => <Svg size={16}><path d="M8 5.5l10 6.5-10 6.5V5.5z" fill="currentColor" stroke="none" /></Svg>;
+const IcoPause = () => <Svg size={16}><rect x="6.5" y="5.5" width="3.6" height="13" rx="1" fill="currentColor" stroke="none" /><rect x="13.9" y="5.5" width="3.6" height="13" rx="1" fill="currentColor" stroke="none" /></Svg>;
+const IcoNext = () => <Svg size={16}><path d="M6 5.5l9 6.5-9 6.5V5.5z" fill="currentColor" stroke="none" /><path d="M18 5.5v13" /></Svg>;
+const IcoSearch = () => <Svg size={14}><circle cx="11" cy="11" r="7" /><path d="M20 20l-3.2-3.2" /></Svg>;
+const IcoClose = () => <Svg size={12}><path d="M6 6l12 12M18 6L6 18" /></Svg>;
+const IcoFull = () => <Svg size={15}><path d="M4.5 9V4.5H9M15 4.5h4.5V9M19.5 15v4.5H15M9 19.5H4.5V15" /></Svg>;
+const IcoVol = () => <Svg size={15}><path d="M4 9.5v5h3.5L12 18V6L7.5 9.5H4z" /><path d="M15.5 9.2a4 4 0 010 5.6M18 6.8a7.5 7.5 0 010 10.4" /></Svg>;
+const IcoMute = () => <Svg size={15}><path d="M4 9.5v5h3.5L12 18V6L7.5 9.5H4z" /><path d="M16 9.5l4.5 5M20.5 9.5l-4.5 5" /></Svg>;
+
+/* ============================== 页面 ============================== */
+
+export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) {
+  const userRef = useRef(user);
+  userRef.current = user;
+
+  /* ------------------------------ 通用 UI ------------------------------ */
+  const [snack, setSnack] = useState('');
+  const snackTimer = useRef<number | undefined>(undefined);
+  const toast = useCallback((txt: string) => {
+    setSnack(txt);
+    window.clearTimeout(snackTimer.current);
+    snackTimer.current = window.setTimeout(() => setSnack(''), 2200);
+  }, []);
+  useEffect(() => () => window.clearTimeout(snackTimer.current), []);
+
+  /* ------------------------------ 布局 ------------------------------ */
+  const [layout, setLayout] = useState<LayoutKey>(() => {
+    try {
+      return localStorage.getItem('rt_watch_layout') === 'side' ? 'side' : 'below';
+    } catch {
+      return 'below';
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('rt_watch_layout', layout);
+    } catch {}
+  }, [layout]);
+
+  /* ------------------------------ 书房与在线 ------------------------------ */
+  const [room, setRoom] = useState<Room | null>(null);
+  useEffect(() => {
+    let alive = true;
+    api<{ room: Room | null }>('/api/rooms/current')
+      .then((r) => {
+        if (alive && r.room) setRoom(r.room);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const onlineCount = room?.onlineUserIds?.length ?? 0;
+  const members = room?.members?.length ? room.members : [user];
+
+  /* ------------------------------ 观看状态 ------------------------------ */
+  const [watch, setWatch] = useState<WatchState | null>(null);
+  const watchRef = useRef<WatchState | null>(null);
+  const offsetRef = useRef(0); // 服务器时间 - 本地时间
+  const mediaKeyRef = useRef('');
+  const readyKeyRef = useRef('');
+  const alignedKeyRef = useRef('');
+  // 每一条「作品|集|线路」只允许让服务端重解析一次，避免源站线路失效时陷入 报错→重解析→再报错 的循环
+  const retriedRef = useRef<Set<string>>(new Set());
+  const stableKeyOf = (s: WatchState | null): string => (s ? `${s.workId}|${s.episodeToken}|${s.lineKey}` : '');
+  const refreshFnRef = useRef<(s: WatchState, failMsg: string) => void>(() => {});
+  const applyingUntilRef = useRef(0);
+  const driftStrikesRef = useRef(0);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+
+  const [tCur, setTcur] = useState(0);
+  const [dur, setDur] = useState(0);
+  const durRef = useRef(0); // 与 dur 同步，供 expectedOf 把预期进度钳在片长内（避免长时间挂起的“播放中”状态算出离谱偏差）
+  const [buf, setBuf] = useState(0);
+  const [drift, setDrift] = useState<number | null>(null);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [buffering, setBuffering] = useState(false);
+  const [mediaError, setMediaError] = useState('');
+  const [ended, setEnded] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [mutedByPolicy, setMutedByPolicy] = useState(false);
+  const [isFs, setIsFs] = useState(false);
+
+  const expectedOf = useCallback((s: WatchState | null, at = Date.now()): number => {
+    if (!s) return 0;
+    const t = Math.max(0, s.position + (s.playing ? (at + offsetRef.current - s.updatedAt) / 1000 : 0));
+    const max = durRef.current;
+    return max > 0 ? Math.min(t, max) : t;
+  }, []);
+
+  const tryPlay = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const p = v.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch((err: { name?: string }) => {
+        if (err?.name === 'NotAllowedError') {
+          // 浏览器拦截带声音的自动播放：先静音起播，再由用户点一下恢复声音
+          v.muted = true;
+          setMuted(true);
+          setMutedByPolicy(true);
+          v.play().catch(() => {});
+        }
+      });
+    }
+  }, []);
+
+  const markReady = useCallback(
+    (key: string) => {
+      if (!key || mediaKeyRef.current !== key) return;
+      const v = videoRef.current;
+      const cur = watchRef.current;
+      if (!v || !cur) return;
+      const exp = expectedOf(cur);
+      const already = readyKeyRef.current === key;
+      readyKeyRef.current = key;
+      // 首次就绪（或首次就绪时还不可 seek，例如 hls.js 要等首个分片缓冲完成）时对齐一次；
+      // 之后不再在事件里反复对齐，偏差交给 600ms 巡检处理，避免与拖动 / 缓冲互相拉扯
+      const seekable = v.readyState >= 1;
+      if (!already || (seekable && alignedKeyRef.current !== key)) {
+        if (seekable) alignedKeyRef.current = key;
+        applyingUntilRef.current = Date.now() + 1500;
+        if (seekable && Math.abs(v.currentTime - exp) > 0.3) {
+          try {
+            v.currentTime = exp;
+          } catch {}
+        }
+      }
+      if (Number.isFinite(v.duration) && v.duration > 0) {
+        durRef.current = v.duration;
+        setDur(v.duration);
+      }
+      if (!already) {
+        setMediaLoading(false);
+        setBuffering(false);
+      }
+      if (cur.playing) tryPlay();
+      else v.pause();
+    },
+    [expectedOf, tryPlay],
+  );
+
+  /** 源站线路失败时：每条「作品|集|线路」只让服务端重解析一次；再失败就明确报错 */
+  const refreshOrFail = useCallback((s: WatchState, failMsg: string) => {
+    const sk = stableKeyOf(s);
+    if (sk && !retriedRef.current.has(sk)) {
+      retriedRef.current.add(sk);
+      refreshFnRef.current(s, failMsg);
+      return;
+    }
+    setMediaLoading(false);
+    setMediaError(failMsg);
+  }, []);
+
+  const destroyHls = useCallback(() => {
+    if (hlsRef.current) {
+      try {
+        hlsRef.current.destroy();
+      } catch {}
+      hlsRef.current = null;
+    }
+  }, []);
+
+  const loadMedia = useCallback(
+    (s: WatchState, key: string) => {
+      const v = videoRef.current;
+      if (!v) return;
+      destroyHls();
+      readyKeyRef.current = '';
+      alignedKeyRef.current = '';
+      driftStrikesRef.current = 0;
+      setMediaError('');
+      setEnded(false);
+      setMediaLoading(true);
+      setBuffering(false);
+      durRef.current = 0;
+      setDur(0);
+      setTcur(0);
+      setDrift(null);
+      setBuf(0);
+      applyingUntilRef.current = Date.now() + 3500;
+      const isHls = s.lineKind === 'm3u8';
+      if (isHls) {
+        // 优先用 hls.js（MSE）：Chromium 系浏览器（含 Edge）虽然 canPlayType 宣称支持 HLS，但原生播放并不可靠
+        if (Hls.isSupported()) {
+          // 第三方 m3u8 线路的 CDN 常常较慢，放宽超时与重试，避免刚起播就被判死刑
+          const hls = new Hls({
+            enableWorker: true,
+            manifestLoadingTimeOut: 15000,
+            levelLoadingTimeOut: 15000,
+            fragLoadingTimeOut: 30000,
+            fragLoadingMaxRetry: 4,
+            fragLoadingRetryDelay: 1200,
+            startPosition: Math.max(0, expectedOf(s)),
+          });
+          hlsRef.current = hls;
+          hls.on(Hls.Events.MANIFEST_PARSED, () => markReady(key));
+          hls.on(Hls.Events.FRAG_BUFFERED, () => markReady(key));
+          hls.on(Hls.Events.ERROR, (_evt, data) => {
+            if (!data?.fatal || mediaKeyRef.current !== key) return;
+            refreshOrFail(s, '备用线路播放失败，请在下方换一条线路');
+          });
+          hls.attachMedia(v);
+          hls.loadSource(s.url);
+          return;
+        }
+        if (v.canPlayType('application/vnd.apple.mpegurl') !== '') {
+          v.src = s.url;
+          v.load();
+          return;
+        }
+        setMediaError('当前浏览器不支持播放 m3u8 线路，请换一条线路');
+        setMediaLoading(false);
+        return;
+      }
+      v.src = s.url;
+      v.load();
+    },
+    [destroyHls, expectedOf, markReady, refreshOrFail],
+  );
+
+  const applyStateToVideo = useCallback(
+    (s: WatchState) => {
+      const v = videoRef.current;
+      if (!v) return;
+      if (readyKeyRef.current !== mediaKeyRef.current) return; // 媒体尚未就绪，markReady 会处理
+      const exp = expectedOf(s);
+      applyingUntilRef.current = Date.now() + 1200;
+      driftStrikesRef.current = 0;
+      if (s.playing) {
+        if (Math.abs(v.currentTime - exp) > 0.6) {
+          try {
+            v.currentTime = exp;
+          } catch {}
+        }
+        if (v.paused) tryPlay();
+      } else {
+        if (!v.paused) v.pause();
+        if (Math.abs(v.currentTime - s.position) > 0.4) {
+          try {
+            v.currentTime = s.position;
+          } catch {}
+        }
+      }
+      if (Number.isFinite(v.duration) && v.duration > 0) {
+        durRef.current = v.duration;
+        setDur(v.duration);
+      }
+    },
+    [expectedOf, tryPlay],
+  );
+
+  const applyServer = useCallback(
+    (state: WatchState | null, serverNow?: number) => {
+      if (typeof serverNow === 'number' && Number.isFinite(serverNow)) offsetRef.current = serverNow - Date.now();
+      watchRef.current = state;
+      setWatch(state);
+      const key = mediaKeyOf(state);
+      if (!state || !key) {
+        if (mediaKeyRef.current) {
+          mediaKeyRef.current = '';
+          readyKeyRef.current = '';
+          destroyHls();
+          const v = videoRef.current;
+          if (v) {
+            try {
+              v.pause();
+              v.removeAttribute('src');
+              v.load();
+            } catch {}
+          }
+          setMediaLoading(false);
+          setMediaError('');
+          setEnded(false);
+          setDrift(null);
+          durRef.current = 0;
+          setDur(0);
+          setTcur(0);
+          setBuf(0);
+        }
+        return;
+      }
+      if (key !== mediaKeyRef.current) {
+        mediaKeyRef.current = key;
+        loadMedia(state, key);
+        return;
+      }
+      applyStateToVideo(state);
+    },
+    [applyStateToVideo, destroyHls, loadMedia],
+  );
+
+  const control = useCallback(
+    async (body: Record<string, unknown>) => {
+      const res = await api<{ state: WatchState; serverNow: number }>('/api/watch/control', { body });
+      if (res?.state) applyServer(res.state, res.serverNow);
+      return res?.state;
+    },
+    [applyServer],
+  );
+
+  // 首屏：拉取当前观看状态（有人已经在放，进来就能直接看）
+  useEffect(() => {
+    let alive = true;
+    api<{ state: WatchState | null; serverNow: number }>('/api/watch/state')
+      .then((r) => {
+        if (alive) applyServer(r.state, r.serverNow);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [applyServer]);
+
+  // 卸载清理
+  useEffect(() => {
+    return () => {
+      destroyHls();
+      const v = videoRef.current;
+      if (v) {
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {}
+      }
+    };
+  }, [destroyHls]);
+
+  // 同步巡检：偏差过大自动对齐；远端在播而本地停住时补播
+  const hasWatch = !!watch;
+  useEffect(() => {
+    if (!hasWatch) return;
+    const timer = window.setInterval(() => {
+      const v = videoRef.current;
+      const s = watchRef.current;
+      if (!v || !s || mediaKeyRef.current === '' || readyKeyRef.current !== mediaKeyRef.current) return;
+      const exp = expectedOf(s);
+      const d = v.currentTime - exp;
+      setDrift(d);
+      if (Number.isFinite(v.duration) && v.duration > 0) {
+        durRef.current = v.duration;
+        setDur(v.duration);
+        if (v.buffered.length) {
+          try {
+            setBuf(v.buffered.end(v.buffered.length - 1) / v.duration);
+          } catch {}
+        }
+      }
+      if (s.playing && !v.paused) {
+        if (Math.abs(d) > 2.2) {
+          driftStrikesRef.current += 1;
+          if (driftStrikesRef.current >= 2) {
+            driftStrikesRef.current = 0;
+            applyingUntilRef.current = Date.now() + 900;
+            try {
+              v.currentTime = exp;
+            } catch {}
+            toast('进度偏差已自动对齐');
+          }
+        } else {
+          driftStrikesRef.current = 0;
+        }
+      }
+      if (s.playing && v.paused && !v.ended && Date.now() > applyingUntilRef.current + 300) {
+        tryPlay();
+      }
+    }, 600);
+    return () => window.clearInterval(timer);
+  }, [hasWatch, expectedOf, toast, tryPlay]);
+
+  /* ------------------------------ 视频事件 ------------------------------ */
+
+  const onVideoMeta = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (Number.isFinite(v.duration) && v.duration > 0) {
+      durRef.current = v.duration;
+      setDur(v.duration);
+    }
+    if (mediaKeyRef.current) markReady(mediaKeyRef.current);
+  };
+  const onTimeUpdate = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    setTcur(v.currentTime);
+  };
+  const onVideoPlay = () => {
+    setBuffering(false);
+    setEnded(false);
+  };
+  const onVideoPause = () => {
+    if (Date.now() < applyingUntilRef.current) return;
+    const v = videoRef.current;
+    const s = watchRef.current;
+    if (!v || !s) return;
+    if (v.ended) return; // ended 事件里统一处理
+    if (s.playing) {
+      applyingUntilRef.current = Date.now() + 1200;
+      control({ action: 'pause', position: v.currentTime }).catch(() => {});
+    }
+  };
+  const onVideoEnded = () => {
+    setEnded(true);
+    const v = videoRef.current;
+    const s = watchRef.current;
+    if (!v || !s || !s.playing) return;
+    applyingUntilRef.current = Date.now() + 1200;
+    control({ action: 'pause', position: Number.isFinite(v.duration) ? v.duration : s.position }).catch(() => {});
+  };
+  const retrySameLine = useCallback(async () => {
+    const s = watchRef.current;
+    if (!s) return;
+    mediaKeyRef.current = '';
+    readyKeyRef.current = '';
+    destroyHls();
+    setMediaError('');
+    setMediaLoading(true);
+    try {
+      await control({ action: 'line', lineKey: s.lineKey });
+    } catch (err) {
+      setMediaLoading(false);
+      setMediaError(errText(err, '片源加载失败，请换一条线路'));
+    }
+  }, [control, destroyHls]);
+  refreshFnRef.current = () => {
+    retrySameLine();
+  };
+  const manualRetry = () => {
+    const s = watchRef.current;
+    if (!s) return;
+    retriedRef.current.delete(stableKeyOf(s));
+    retrySameLine();
+  };
+  const onVideoError = () => {
+    const v = videoRef.current;
+    const s = watchRef.current;
+    if (!v || !s || !mediaKeyRef.current) return;
+    // 只处理「当前正在加载的媒体」自身的错误；切换媒体时旧 load() 被中断的 error 忽略
+    if (mediaKeyRef.current !== mediaKeyOf(s)) return;
+    refreshOrFail(s, '片源加载失败，请在下方换一条线路');
+  };
+  const onVideoWaiting = () => {
+    if (readyKeyRef.current === mediaKeyRef.current && watchRef.current?.playing) setBuffering(true);
+  };
+  const onVideoPlaying = () => setBuffering(false);
+  const onVideoCanPlay = () => {
+    setBuffering(false);
+    if (mediaKeyRef.current) markReady(mediaKeyRef.current);
+  };
+
+  useEffect(() => {
+    const onFs = () => setIsFs(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+
+  /* ------------------------------ 播放控制（本端操作 → 广播） ------------------------------ */
+
+  const togglePlay = useCallback(() => {
+    const s = watchRef.current;
+    const v = videoRef.current;
+    if (!s || !v) return;
+    const ready = readyKeyRef.current === mediaKeyRef.current;
+    if (ended || (!s.playing && dur > 0 && s.position >= dur - 0.5)) {
+      // 重播
+      control({ action: 'seek', position: 0 })
+        .then(() => control({ action: 'play', position: 0 }))
+        .catch((err) => toast(errText(err, '操作失败')));
+      return;
+    }
+    if (s.playing) {
+      const pos = ready ? v.currentTime : expectedOf(s);
+      applyingUntilRef.current = Date.now() + 1200;
+      v.pause();
+      control({ action: 'pause', position: pos }).catch((err) => toast(errText(err, '操作失败')));
+    } else {
+      const pos = ready ? v.currentTime : s.position;
+      applyingUntilRef.current = Date.now() + 1200;
+      if (ready && Math.abs(v.currentTime - s.position) > 0.6) {
+        try {
+          v.currentTime = s.position;
+        } catch {}
+      }
+      tryPlay();
+      control({ action: 'play', position: pos }).catch((err) => toast(errText(err, '操作失败')));
+    }
+  }, [control, dur, ended, expectedOf, toast, tryPlay]);
+
+  const seekTo = useCallback(
+    (t: number) => {
+      const s = watchRef.current;
+      const v = videoRef.current;
+      if (!s || !v) return;
+      const max = dur > 0 ? dur : Math.max(s.position, t);
+      const target = Math.max(0, Math.min(t, max));
+      setEnded(false);
+      driftStrikesRef.current = 0;
+      applyingUntilRef.current = Date.now() + 1200;
+      if (readyKeyRef.current === mediaKeyRef.current) {
+        try {
+          v.currentTime = target;
+        } catch {}
+      }
+      setTcur(target);
+      control({ action: 'seek', position: target }).catch((err) => toast(errText(err, '操作失败')));
+    },
+    [control, dur, toast],
+  );
+
+  const toggleMute = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.muted = !v.muted;
+    setMuted(v.muted);
+    if (!v.muted) setMutedByPolicy(false);
+  }, []);
+  const unmute = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.muted = false;
+    setMuted(false);
+    setMutedByPolicy(false);
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else {
+      el.requestFullscreen?.().catch(() => {});
+    }
+  }, []);
+
+  // 进度条拖动
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const dragTRef = useRef<number | null>(null);
+  const [dragT, setDragT] = useState<number | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const ratioFromEvent = (clientX: number): number => {
+    const el = barRef.current;
+    if (!el) return 0;
+    const r = el.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+  };
+  const onBarDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!watch || !dur) return;
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+    const t = ratioFromEvent(e.clientX) * dur;
+    dragTRef.current = t;
+    setDragT(t);
+    setDragging(true);
+  };
+  const onBarMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (dragTRef.current === null) return;
+    const t = ratioFromEvent(e.clientX) * dur;
+    dragTRef.current = t;
+    setDragT(t);
+  };
+  const onBarUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (dragTRef.current === null) return;
+    const t = ratioFromEvent(e.clientX) * dur;
+    dragTRef.current = null;
+    setDragT(null);
+    setDragging(false);
+    seekTo(t);
+  };
+
+  /* ------------------------------ 当前作品的选集（用于「下一集」） ------------------------------ */
+  const detailCacheRef = useRef<Map<string, WatchDetail>>(new Map());
+  const detailInflightRef = useRef<Map<string, Promise<WatchDetail>>>(new Map());
+  const fetchDetail = useCallback((id: string): Promise<WatchDetail> => {
+    const cached = detailCacheRef.current.get(id);
+    if (cached) return Promise.resolve(cached);
+    const going = detailInflightRef.current.get(id);
+    if (going) return going;
+    const p = api<{ work: WatchDetail }>(`/api/watch/detail?id=${encodeURIComponent(id)}`)
+      .then((r) => {
+        detailCacheRef.current.set(id, r.work);
+        detailInflightRef.current.delete(id);
+        return r.work;
+      })
+      .catch((err) => {
+        detailInflightRef.current.delete(id);
+        throw err;
+      });
+    detailInflightRef.current.set(id, p);
+    return p;
+  }, []);
+  const [curEpisodes, setCurEpisodes] = useState<WatchEpisode[]>([]);
+  const watchWorkId = watch?.workId || '';
+  useEffect(() => {
+    if (!watchWorkId) {
+      setCurEpisodes([]);
+      return;
+    }
+    let alive = true;
+    fetchDetail(watchWorkId)
+      .then((d) => {
+        if (alive) setCurEpisodes(d.episodes || []);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [watchWorkId, fetchDetail]);
+  const nextEpisode = useMemo(() => {
+    if (!watch) return null;
+    return curEpisodes.find((e) => e.number > watch.episode) || null;
+  }, [curEpisodes, watch]);
+  const [switching, setSwitching] = useState(false);
+  const switchRef = useRef(false);
+  const goNext = () => {
+    const s = watchRef.current;
+    if (!s || switchRef.current) return;
+    if (!nextEpisode) {
+      toast('已经是最后一集了');
+      return;
+    }
+    // 切集需要服务端向源站重新解析选集与线路，慢的时候要十几秒：给出明确反馈并防止重复点击
+    switchRef.current = true;
+    setSwitching(true);
+    toast(`正在切到 ${nextEpisode.title}…`);
+    control({ action: 'episode', episode: nextEpisode.number })
+      .then((st) => {
+        if (st) toast(`已切到 ${st.episodeTitle || nextEpisode.title} · 两端同步`);
+      })
+      .catch((err) => toast(errText(err, '切集失败，请稍后再试')))
+      .finally(() => {
+        switchRef.current = false;
+        setSwitching(false);
+      });
+  };
+
+  /* ------------------------------ 片库与搜索 ------------------------------ */
+  const [tab, setTab] = useState<TabKey>('series');
+  const [query, setQuery] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [items, setItems] = useState<WatchWork[]>([]);
+  const [listLoading, setListLoading] = useState(false);
+  const [listError, setListError] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    setListLoading(true);
+    setListError('');
+    const url = query
+      ? `/api/watch/search?q=${encodeURIComponent(query)}`
+      : `/api/watch/catalog?kind=${tab}&limit=24`;
+    api<{ items: WatchWork[] }>(url)
+      .then((r) => {
+        if (alive) setItems(r.items || []);
+      })
+      .catch((err) => {
+        if (alive) {
+          setItems([]);
+          setListError(errText(err, '片库加载失败'));
+        }
+      })
+      .finally(() => {
+        if (alive) setListLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [tab, query, reloadTick]);
+
+  // 网格列数（按容器宽度计算，用于把展开栏插在选中卡片所在行末尾）
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const [cols, setCols] = useState(4);
+  useEffect(() => {
+    const el = gridRef.current;
+    if (!el) return;
+    const calc = () => {
+      const w = el.clientWidth;
+      if (w <= 0) return;
+      const c = w < 250 ? 1 : w < 470 ? 2 : Math.max(2, Math.floor((w + 14) / 178));
+      setCols(Math.min(6, c));
+    };
+    calc();
+    const ro = new ResizeObserver(calc);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  /* ------------------------------ 展开：选集 + 选源 ------------------------------ */
+  const [selId, setSelId] = useState<string | null>(null);
+  const selIdRef = useRef<string | null>(null);
+  const [exp, setExp] = useState<{
+    loading: boolean;
+    error: string;
+    work: WatchDetail | null;
+    lines: WatchLine[];
+    linesLoading: boolean;
+    episode: number;
+    lineKey: string;
+  } | null>(null);
+
+  const closeExpand = () => {
+    selIdRef.current = null;
+    setSelId(null);
+    setExp(null);
+  };
+
+  const pickDefaultLine = (lines: WatchLine[], wanted: string): string => {
+    if (wanted && lines.some((l) => l.key === wanted)) return wanted;
+    return lines.find((l) => l.selected)?.key || lines.find((l) => l.official)?.key || lines[0]?.key || '';
+  };
+
+  const openCard = async (work: WatchWork) => {
+    if (selIdRef.current === work.id) {
+      closeExpand();
+      return;
+    }
+    selIdRef.current = work.id;
+    setSelId(work.id);
+    const cur = watchRef.current;
+    const sameWork = !!cur && cur.workId === work.id;
+    const ep = sameWork && cur ? cur.episode : 1;
+    setExp({ loading: true, error: '', work: null, lines: [], linesLoading: true, episode: ep, lineKey: sameWork && cur ? cur.lineKey : '' });
+    try {
+      const d = await fetchDetail(work.id);
+      if (selIdRef.current !== work.id) return;
+      const epObj = d.episodes.find((e) => e.number === ep) || d.episodes[0];
+      let lines: WatchLine[] = [];
+      try {
+        const r = await api<{ lines: WatchLine[] }>(`/api/watch/lines?token=${encodeURIComponent(epObj.token)}`);
+        lines = r.lines || [];
+      } catch {
+        lines = [];
+      }
+      if (selIdRef.current !== work.id) return;
+      setExp((prev) =>
+        prev
+          ? {
+              ...prev,
+              loading: false,
+              work: d,
+              episode: epObj.number,
+              lines,
+              linesLoading: false,
+              lineKey: pickDefaultLine(lines, prev.lineKey),
+              error: lines.length ? '' : '没有取到可用线路，请稍后再试',
+            }
+          : prev,
+      );
+    } catch (err) {
+      if (selIdRef.current === work.id) {
+        setExp((prev) => (prev ? { ...prev, loading: false, linesLoading: false, error: errText(err, '选集读取失败') } : prev));
+      }
+    }
+  };
+
+  const pickEpisode = async (n: number) => {
+    const workId = selIdRef.current;
+    const curWork = exp?.work;
+    if (!curWork || !workId) return;
+    const epObj = curWork.episodes.find((e) => e.number === n);
+    if (!epObj) return;
+    const prevLine = exp.lineKey;
+    setExp((prev) => (prev ? { ...prev, episode: n, linesLoading: true, error: '' } : prev));
+    try {
+      const r = await api<{ lines: WatchLine[] }>(`/api/watch/lines?token=${encodeURIComponent(epObj.token)}`);
+      if (selIdRef.current !== workId) return;
+      const lines = r.lines || [];
+      setExp((prev) =>
+        prev
+          ? {
+              ...prev,
+              episode: n,
+              lines,
+              linesLoading: false,
+              lineKey: pickDefaultLine(lines, prevLine),
+              error: lines.length ? '' : '没有取到可用线路，请稍后再试',
+            }
+          : prev,
+      );
+    } catch (err) {
+      if (selIdRef.current === workId) {
+        setExp((prev) => (prev ? { ...prev, linesLoading: false, error: errText(err, '线路读取失败') } : prev));
+      }
+    }
+  };
+
+  const pickLine = (key: string) => {
+    setExp((prev) => (prev ? { ...prev, lineKey: key } : prev));
+  };
+
+  const epLabelOf = (d: WatchDetail, n: number): string => {
+    const ep = d.episodes.find((e) => e.number === n);
+    if (!ep) return `第 ${n} 集`;
+    if (d.episodes.length === 1 && (d.kind === 'movie' || !n)) return ep.title || '正片';
+    return ep.title || `第 ${n} 集`;
+  };
+
+  const goState = (): { label: string; disabled: boolean } => {
+    if (!exp || !exp.work || !selId) return { label: '正在读取选集…', disabled: true };
+    const epN = exp.episode;
+    const epLabel = epLabelOf(exp.work, epN);
+    const line = exp.lines.find((l) => l.key === exp.lineKey) || null;
+    const lineName = line ? line.label : '';
+    const cur = watch;
+    if (exp.linesLoading) return { label: '正在读取线路…', disabled: true };
+    if (!cur) {
+      return { label: `▶ 开始播放 · ${epLabel}${lineName ? ` · ${lineName}` : ''}`, disabled: !line };
+    }
+    const same = cur.workId === selId && cur.episode === epN && cur.lineKey === exp.lineKey;
+    if (same) {
+      if (cur.playing) return { label: '✓ 正在播放中', disabled: true };
+      return { label: `▶ 继续播放 · ${epLabel}`, disabled: false };
+    }
+    if (cur.workId === selId && cur.episode === epN) {
+      return { label: `换到 ${lineName || '所选线路'}（两端同步）`, disabled: !line };
+    }
+    if (cur.workId === selId) {
+      return { label: `切到 ${epLabel}${lineName ? ` · ${lineName}` : ''}（两端同步）`, disabled: !line };
+    }
+    return { label: `切到《${exp.work.title}》${epLabel}（两端同步）`, disabled: !line };
+  };
+
+  const doStart = async () => {
+    if (!exp || !exp.work || !selId) return;
+    const cur = watchRef.current;
+    const same = !!cur && cur.workId === selId && cur.episode === exp.episode && cur.lineKey === exp.lineKey;
+    try {
+      if (same) {
+        if (cur && cur.playing) return;
+        await control({ action: 'play', position: cur ? cur.position : 0 });
+        toast('继续播放 · 两端同步');
+        return;
+      }
+      const epLabel = epLabelOf(exp.work, exp.episode);
+      if (cur && cur.workId === selId && cur.episode === exp.episode) {
+        // 同一集只换线路：保留当前进度，不从头开始
+        const st = await control({ action: 'line', lineKey: exp.lineKey });
+        const lineName = st?.lineLabel || exp.lines.find((l) => l.key === exp.lineKey)?.label || '新线路';
+        // 源站的备用线路列表会轮换：所选线路若已不在列表里，服务端会回退到默认线路，按实际结果提示
+        toast(st && st.lineKey !== exp.lineKey ? `所选线路已失效，自动换到 ${lineName} · 两端同步` : `已换到 ${lineName} · 两端同步`);
+        return;
+      }
+      if (cur && cur.workId === selId) {
+        await control({ action: 'episode', episode: exp.episode });
+        toast(`已切到 ${epLabel} · 两端同步起播`);
+        return;
+      }
+      await control({ action: 'start', workId: selId, episode: exp.episode, lineKey: exp.lineKey });
+      toast(`开始播放《${exp.work.title}》· 另一端会自动跟上`);
+    } catch (err) {
+      toast(errText(err, '起播失败，请换一条线路试试'));
+    }
+  };
+
+  const pickTab = (k: TabKey) => {
+    setTab(k);
+    if (query) {
+      setQuery('');
+      setSearchInput('');
+      closeExpand();
+    }
+  };
+
+  const submitSearch = (e: FormEvent) => {
+    e.preventDefault();
+    const q = searchInput.trim();
+    closeExpand();
+    setQuery(q);
+  };
+
+  const clearSearch = () => {
+    setSearchInput('');
+    setQuery('');
+    closeExpand();
+  };
+
+  /* ------------------------------ 聊天与弹幕 ------------------------------ */
+  const [chat, setChat] = useState<ChatLine[]>([]);
+  const [chatText, setChatText] = useState('');
+  const [danmuOn, setDanmuOn] = useState(true);
+  const danmuRef = useRef(true);
+  danmuRef.current = danmuOn;
+  const danmuLayerRef = useRef<HTMLDivElement | null>(null);
+  const msgsRef = useRef<HTMLDivElement | null>(null);
+  const helloDoneRef = useRef(false);
+
+  const flyDanmu = useCallback((text: string, mine: boolean) => {
+    const layer = danmuLayerRef.current;
+    if (!layer) return;
+    while (layer.children.length > 14) layer.removeChild(layer.firstChild as Node);
+    const el = document.createElement('span');
+    el.className = `danmu${mine ? ' mine' : ''}`;
+    el.textContent = text;
+    el.style.top = `${8 + Math.random() * 58}%`;
+    el.style.animationDuration = `${Math.max(6, 9 + Math.random() * 3)}s`;
+    layer.appendChild(el);
+    window.setTimeout(() => {
+      el.remove();
+    }, 13000);
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    api<{ messages: WatchMessage[] }>('/api/watch/messages')
+      .then((r) => {
+        if (!alive) return;
+        const hist: ChatLine[] = (r.messages || []).map((m) => ({
+          id: m.id,
+          kind: 'chat',
+          userId: m.userId,
+          displayName: m.displayName,
+          text: m.text,
+          at: m.at,
+        }));
+        setChat((prev) => {
+          const have = new Set(prev.map((m) => m.id));
+          return [...hist.filter((m) => !have.has(m.id)), ...prev];
+        });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const sock = getSocket();
+    const onState = (p: { state: WatchState | null; serverNow: number }) => applyServer(p.state, p.serverNow);
+    const onChat = (p: { message: WatchMessage }) => {
+      const m = p.message;
+      if (!m?.id) return;
+      const mine = m.userId === userRef.current.id;
+      setChat((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, { id: m.id, kind: 'chat', userId: m.userId, displayName: m.displayName, text: m.text, at: m.at }]));
+      if (danmuRef.current) flyDanmu(m.text, mine);
+    };
+    const onNotice = (p: { kind?: string; text?: string; at?: number }) => {
+      if (!p?.text) return;
+      const at = p.at || Date.now();
+      setChat((prev) => [
+        ...prev,
+        { id: `n-${at}-${Math.random().toString(36).slice(2, 8)}`, kind: p.kind === 'enter' ? 'enter' : 'sys', text: p.text as string, at },
+      ]);
+    };
+    const onPresence = (p: { onlineUserIds?: string[] }) => {
+      if (!Array.isArray(p?.onlineUserIds)) return;
+      setRoom((prev) => (prev ? { ...prev, onlineUserIds: p.onlineUserIds as string[] } : prev));
+    };
+    sock.on('watch:state', onState);
+    sock.on('watch:chat', onChat);
+    sock.on('watch:notice', onNotice);
+    sock.on('room:presence', onPresence);
+    sock.emit('watch:hello', {}, (res: { ok?: boolean }) => {
+      if (res?.ok && !helloDoneRef.current) {
+        helloDoneRef.current = true;
+        setChat((prev) => [
+          ...prev,
+          { id: `self-enter-${Date.now()}`, kind: 'enter', text: `${userRef.current.displayName} 进入了一起看视频`, at: Date.now() },
+        ]);
+      }
+    });
+    return () => {
+      sock.off('watch:state', onState);
+      sock.off('watch:chat', onChat);
+      sock.off('watch:notice', onNotice);
+      sock.off('room:presence', onPresence);
+    };
+  }, [applyServer, flyDanmu]);
+
+  useEffect(() => {
+    const el = msgsRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [chat.length]);
+
+  const sendChat = (e: FormEvent) => {
+    e.preventDefault();
+    const text = chatText.trim();
+    if (!text) return;
+    const prev = chatText;
+    setChatText('');
+    getSocket().emit('watch:chat', { text: text.slice(0, 200) }, (res: { ok?: boolean; error?: string }) => {
+      if (!res?.ok) {
+        toast(res?.error || '发送失败');
+        setChatText(prev);
+      }
+    });
+  };
+
+  /* ------------------------------ 渲染数据 ------------------------------ */
+  const isPlaying = !!watch?.playing;
+  const shownPos = dragT !== null ? dragT : tCur;
+  const pct = dur > 0 ? Math.max(0, Math.min(1, shownPos / dur)) : 0;
+  const bufPct = Math.max(0, Math.min(1, buf || 0));
+  const absDrift = drift === null ? 0 : Math.abs(drift);
+  const chipState: 'ok' | 'warn' | 'paused' | 'hidden' = !watch ? 'hidden' : !watch.playing ? 'paused' : drift === null ? 'ok' : absDrift > 1.5 ? 'warn' : 'ok';
+  const chipText = !watch
+    ? ''
+    : !watch.playing
+      ? ended
+        ? '已播完 · 两端同步'
+        : '已暂停 · 两端同步'
+      : drift === null
+        ? '同步中'
+        : absDrift > 1.5
+          ? `偏差 ${absDrift.toFixed(1)}s · ${drift && drift > 0 ? '我快了' : '我慢了'}`
+          : `同步中 · 偏差 ${absDrift.toFixed(1)}s`;
+  const gs = goState();
+  const selWork = exp?.work || null;
+  const selPos = selId ? items.findIndex((w) => w.id === selId) : -1;
+  const rowStart = selPos >= 0 ? Math.floor(selPos / cols) * cols : -1;
+  const rowEnd = rowStart >= 0 ? Math.min(items.length - 1, rowStart + cols - 1) : -1;
+  const titleSub = watch
+    ? `${watch.episodeTitle} · ${watch.lineLabel}`
+    : '晚间书房里两个人共用这一块屏幕';
+  const nowMain = watch ? `正在看：《${watch.title}》${watch.episodeTitle} · ${watch.lineLabel}` : '还没有人放片 · 从下面挑一部开播';
+  const catLabel = CATS.find((c) => c.key === tab)?.label || '电视剧';
+
+  const renderExpand = () => {
+    if (!exp || !selId) return null;
+    const work = exp.work;
+    const base = (work || items.find((w) => w.id === selId)) as WatchWork | undefined;
+    if (!base) return null;
+    const poster = work?.poster || base.poster || '';
+    return (
+      <div className="expand" id="expand">
+        <div className="ex-head">
+          <div className="ex-poster">
+            {poster ? (
+              <img src={imgUrl(poster)} alt="" onError={(e) => { e.currentTarget.style.visibility = 'hidden'; }} />
+            ) : null}
+          </div>
+          <div className="ex-t">
+            <b>{work?.title || base.title}</b>
+            {watch?.workId === selId ? <span className="badge ok">正在看</span> : null}
+            <div className="m">
+              {metaLine({ year: work?.year ?? base.year, kind: work?.kind || base.kind, remarks: work?.remarks || base.remarks, episodes: work?.episodeCount || base.episodes })}
+              {work ? ` · 共 ${work.episodes.length} ${unitOf(work.kind)} · ${exp.lines.length || orSans} 条线路` : ''}
+            </div>
+          </div>
+          <button type="button" className="x" onClick={closeExpand} aria-label="收起"><IcoClose /></button>
+        </div>
+
+        {exp.loading ? (
+          <div className="ex-state">正在读取选集…</div>
+        ) : !work ? (
+          <div className="ex-state err">{exp.error || '选集读取失败'}<button type="button" className="retry-link" onClick={() => { const w = items.find((x) => x.id === selId); if (w) { selIdRef.current = null; openCard(w); } }}>重试</button></div>
+        ) : (
+          <>
+            <div className="ex-row">
+              <div className="lab">选集</div>
+              <div className="eps">
+                {work.episodes.slice(0, 60).map((ep) => (
+                  <button
+                    key={ep.number}
+                    type="button"
+                    className={`ep${exp.episode === ep.number ? ' on' : ''}${watch?.workId === selId && watch.episode === ep.number ? ' cur' : ''}`}
+                    title={ep.title}
+                    onClick={() => pickEpisode(ep.number)}
+                  >
+                    {work.episodes.length === 1 && work.kind === 'movie' ? '正片' : ep.number}
+                  </button>
+                ))}
+                {work.episodes.length > 60 ? <span className="eps-note">共 {work.episodes.length} 集，此处列前 60 集</span> : null}
+              </div>
+            </div>
+            <div className="ex-row">
+              <div className="lab">选源</div>
+              <div className="srcs">
+                {exp.linesLoading ? (
+                  <div className="ex-state">正在读取线路…</div>
+                ) : exp.lines.length === 0 ? (
+                  <div className="ex-state err">{exp.error || '暂时没有可用线路'}</div>
+                ) : (
+                  exp.lines.map((l) => (
+                    <button
+                      key={l.key}
+                      type="button"
+                      className={`src${exp.lineKey === l.key ? ' on' : ''}`}
+                      onClick={() => pickLine(l.key)}
+                    >
+                      <span className="radio" />
+                      <span className="sname">
+                        <b>{l.label}</b>
+                        <span className="sd">{l.kind === 'm3u8' ? 'm3u8 直连 · 第三方备用线路' : `官方线路 · ${l.quality || '高清'} · MP4`}</span>
+                      </span>
+                      <span className="st">
+                        {l.selected || l.official ? <span className="badge ok">推荐</span> : <span className="badge mut">备用</span>}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+            <div className="ex-act">
+              <button type="button" className="btn-primary" disabled={gs.disabled || exp.linesLoading} onClick={doStart}>{gs.label}</button>
+              <div className="hint">
+                {exp.error && !exp.linesLoading
+                  ? exp.error
+                  : exp.lines.length
+                    ? `已选：${epLabelOf(work, exp.episode)} · ${exp.lines.find((l) => l.key === exp.lineKey)?.label || ''}`
+                    : '选好集数与线路后，这块屏幕会对书房里的两个人同时起播'}
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  /* ------------------------------ 渲染 ------------------------------ */
+
+  return (
+    <div className="watch-view">
+      <header className="wtop">
+        <div className="wtop-in">
+          <button className="backbtn" type="button" title="返回书房的娱乐天地" onClick={onBack}>
+            <IcoBack />
+            书房
+          </button>
+          <div className="wtitle">
+            <b>一起看视频</b>
+            <span className="wsub"><i />{room?.name || '书房'} · 已连接 · {onlineCount} 人在线</span>
+          </div>
+          <span className="wtop-sp" />
+          <div className="ctl-group">
+            <span className="ctl-lab">聊天位置</span>
+            <div className="seg" role="group" aria-label="聊天位置">
+              <button type="button" className={layout === 'below' ? 'on' : ''} title="仿 B 站直播的弹幕区：聊天框小，放在播放器正下方" onClick={() => setLayout('below')}>视频下方</button>
+              <button type="button" className={layout === 'side' ? 'on' : ''} title="仿 B 站直播网页版：右侧窄聊天栏，与播放器并排" onClick={() => setLayout('side')}>直播式侧栏</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div className={`watch-wrap lay-${layout}`}>
+        {/* ---------- 播放器 ---------- */}
+        <section className="w-player" aria-label="一起看播放器">
+          <div className={`stage${watch ? '' : ' idle'}${watch && !watch.playing ? ' paused' : ''}`} ref={stageRef}>
+            <video
+              ref={videoRef}
+              className="w-video"
+              playsInline
+              preload="auto"
+              style={{ opacity: watch ? 1 : 0 }}
+              onLoadedMetadata={onVideoMeta}
+              onCanPlay={onVideoCanPlay}
+              onTimeUpdate={onTimeUpdate}
+              onPlay={onVideoPlay}
+              onPause={onVideoPause}
+              onEnded={onVideoEnded}
+              onError={onVideoError}
+              onWaiting={onVideoWaiting}
+              onPlaying={onVideoPlaying}
+            />
+            <div className="p-scrim" />
+
+            <div className="p-top">
+              <div className="p-title">
+                <span>{watch ? `《${watch.title}》` : '一起看视频'}</span>
+                <small>{titleSub}</small>
+              </div>
+              <div className="p-presence">
+                <span className="avs">
+                  {members.map((m) => (
+                    <span key={m.id} className={`av ${m.id === user.id ? 'me' : 'su'}`}>{Array.from(m.displayName || '读')[0]}</span>
+                  ))}
+                </span>
+                <span className="p-online"><b>{onlineCount}</b> 人在线</span>
+              </div>
+            </div>
+
+            {!watch ? (
+              <div className="p-idle">
+                <div className="ring">▶</div>
+                <b>还没有人放片</b>
+                <span>从下面挑一部，点开选好集数和线路，这块屏幕就会对书房里的两个人同时起播。</span>
+              </div>
+            ) : null}
+
+            {watch && mediaLoading && !mediaError ? (
+              <div className="w-loading"><span className="spin" />正在接通片源…</div>
+            ) : null}
+
+            {watch && !mediaLoading && !mediaError && buffering ? (
+              <div className="w-loading small"><span className="spin" />缓冲中…</div>
+            ) : null}
+
+            {watch && mediaError ? (
+              <div className="w-error">
+                <b>播放出了点问题</b>
+                <span>{mediaError}</span>
+                <div className="w-error-act">
+                  <button type="button" onClick={manualRetry}>重试</button>
+                  {selId !== watch.workId ? (
+                    <button type="button" className="ghost" onClick={() => { const w = items.find((x) => x.id === watch.workId); if (w) openCard(w); else toast('请在下方片库中找到这部片，展开后更换线路'); }}>换线路</button>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            {watch && mutedByPolicy ? (
+              <button type="button" className="w-unmute" onClick={unmute}>
+                <IcoMute />
+                浏览器已静音自动播放 · 点此开启声音
+              </button>
+            ) : null}
+
+            <div className="p-ctl">
+              <div
+                className={`bar${dragging ? ' drag' : ''}`}
+                ref={barRef}
+                onPointerDown={onBarDown}
+                onPointerMove={onBarMove}
+                onPointerUp={onBarUp}
+                onPointerCancel={onBarUp}
+                role="slider"
+                aria-label="播放进度"
+                aria-valuemin={0}
+                aria-valuemax={Math.round(dur)}
+                aria-valuenow={Math.round(shownPos)}
+                tabIndex={-1}
+              >
+                <div className="track"><div className="buf" style={{ width: `${bufPct * 100}%` }} /><div className="fill" style={{ width: `${pct * 100}%` }} /></div>
+                <div className="knob" style={{ left: `${pct * 100}%` }} />
+              </div>
+              <div className="ctl-row">
+                <button className="iconbtn" type="button" title="播放 / 暂停（两端同步）" disabled={!watch} onClick={togglePlay}>
+                  {isPlaying ? <IcoPause /> : <IcoPlay />}
+                </button>
+                <button className={`iconbtn${switching ? ' busy' : ''}`} type="button" title={switching ? '正在切到下一集…' : '下一集（两端同步）'} disabled={!watch || !nextEpisode || switching} onClick={goNext}>
+                  {switching ? <span className="spin" /> : <IcoNext />}
+                </button>
+                <span className="time"><span>{fmtTime(shownPos)}</span> / <span>{fmtTime(dur || (watch?.position ? 0 : 0))}</span></span>
+                {chipState !== 'hidden' ? (
+                  <span className={`syncchip ${chipState}`}><i className="dot" /><span>{chipText}</span></span>
+                ) : null}
+                {chipState === 'warn' ? (
+                  <button className="alignbtn" type="button" onClick={() => { const s = watchRef.current; if (s) seekTo(expectedOf(s)); }}>一键对齐</button>
+                ) : null}
+                <span className="ctl-sp" />
+                {watch ? (
+                  <button className="iconbtn ghost" type="button" title={muted ? '开启声音' : '静音'} onClick={toggleMute}>
+                    {muted ? <IcoMute /> : <IcoVol />}
+                  </button>
+                ) : null}
+                <button className="iconbtn ghost" type="button" title={isFs ? '退出全屏' : '全屏'} onClick={toggleFullscreen}>
+                  <IcoFull />
+                </button>
+              </div>
+            </div>
+
+            <div className="danmu-layer" ref={danmuLayerRef} aria-hidden="true" />
+          </div>
+
+          <div className="pmeta">
+            <div className="now">
+              <span className={`live-dot${watch ? (watch.playing ? ' ok' : ' warn') : ''}`} />
+              <span className="n-main">{nowMain}</span>
+            </div>
+            <span className="meta-sp" />
+            <span className="meta-note">{watch ? '进度以书房服务器时间为准，两端自动对齐' : '片源来自 kanju42.com，播放时两端各自直连 CDN'}</span>
+          </div>
+        </section>
+
+        {/* ---------- 聊天框（B 站直播弹幕区样式） ---------- */}
+        <aside className="w-chat" aria-label="一起看聊天">
+          <div className="chat">
+            <div className="chat-h">
+              <span className="ch-t">聊天</span>
+              <span className="ch-cnt"><i />{onlineCount} 人在线</span>
+              <span className="ch-sp" />
+              <button className={`ch-opt${danmuOn ? '' : ' off'}`} type="button" aria-pressed={danmuOn} title="弹幕开关" onClick={() => setDanmuOn((v) => !v)}>
+                弹幕 {danmuOn ? '开' : '关'}
+              </button>
+            </div>
+            <div className="msgs" ref={msgsRef}>
+              {chat.length === 0 ? <div className="chat-empty">边看边聊，发一句弹幕吧</div> : null}
+              {chat.map((m) =>
+                m.kind === 'chat' ? (
+                  <div key={m.id} className="ln">
+                    <span className={`un ${m.userId === user.id ? 'me' : 'su'}`}>{m.displayName}：</span>
+                    <span className="tx">{m.text}</span>
+                  </div>
+                ) : (
+                  <div key={m.id} className={`sysln${m.kind === 'enter' ? ' enter' : ''}`}>
+                    <span><i className="tm">{hm(m.at)}</i>{m.text}</span>
+                  </div>
+                ),
+              )}
+            </div>
+            <form className="chat-f" autoComplete="off" onSubmit={sendChat}>
+              <span className="cf-av">{Array.from(user.displayName || '读')[0]}</span>
+              <input
+                type="text"
+                maxLength={200}
+                placeholder="发个弹幕，一起吐槽…"
+                aria-label="聊天输入"
+                value={chatText}
+                onChange={(e) => setChatText(e.target.value)}
+              />
+              <button className="cf-send" type="submit">发送</button>
+            </form>
+          </div>
+        </aside>
+
+        {/* ---------- 片库 ---------- */}
+        <section className="w-catalog cat" aria-label="片库">
+          <div className="cat-head">
+            <div className="tabs">
+              {CATS.map((c) => (
+                <button key={c.key} type="button" className={`tab${!query && tab === c.key ? ' on' : ''}`} onClick={() => pickTab(c.key)}>{c.label}</button>
+              ))}
+            </div>
+            <form className="search" autoComplete="off" onSubmit={submitSearch}>
+              <IcoSearch />
+              <input
+                type="search"
+                placeholder="搜索全站：漫长的季节 / 三体 / 繁花 / 狂飙"
+                aria-label="搜索全站剧名"
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+              />
+              {query ? <button type="button" className="search-clear" title="清除搜索" onClick={clearSearch}>清除</button> : null}
+              <button type="submit">搜索</button>
+            </form>
+          </div>
+          <div className="cat-note">
+            <span className="nd" />
+            {query ? (
+              <>
+                搜索「<b>{query}</b>」· {listLoading ? '搜索中…' : `共 ${items.length} 条`} <span className="sep">|</span> 与看剧AI站内搜索同源（实时结果）
+              </>
+            ) : (
+              <>
+                内容来自 <b>kanju42.com</b> · {catLabel} · {listLoading ? '加载中…' : `共 ${items.length} 部`} <span className="sep">|</span> 服务端每 30 分钟同步一次，封面 / 选集 / 线路随源站更新
+              </>
+            )}
+          </div>
+
+          <div className="grid" ref={gridRef} style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
+            {listLoading && items.length === 0 ? (
+              Array.from({ length: Math.max(4, cols) }).map((_, i) => (
+                <div key={`sk-${i}`} className="card sk">
+                  <div className="poster shimmer" />
+                  <div className="sk-line" />
+                  <div className="sk-line short" />
+                </div>
+              ))
+            ) : listError ? (
+              <div className="empty">
+                <b>{listError}</b>
+                <button type="button" className="retry-link" onClick={() => setReloadTick((v) => v + 1)}>重新加载</button>
+              </div>
+            ) : items.length === 0 ? (
+              <div className="empty">
+                <b>没有找到「{query}」</b>
+                换个关键词试试，例如：漫长的季节、三体、繁花、狂飙
+              </div>
+            ) : (
+              items.map((w, i) => {
+                const isCur = watch?.workId === w.id;
+                const isOn = selId === w.id;
+                return (
+                  <Fragment key={w.id}>
+                    <button
+                      type="button"
+                      className={`card${isCur ? ' playing' : ''}${isOn ? ' on' : ''}`}
+                      aria-expanded={isOn}
+                      onClick={() => openCard(w)}
+                    >
+                      <div className="poster">
+                        {w.poster ? <img src={imgUrl(w.poster)} alt={w.title} loading="lazy" onError={(e) => { e.currentTarget.style.visibility = 'hidden'; }} /> : null}
+                        <span className="nowb"><i />正在看</span>
+                        <span className="srcn">{w.episodes ? `${w.episodes} ${unitOf(w.kind)}` : KIND_LABEL[w.kind] || '片源'}</span>
+                      </div>
+                      <div className="c-title">{w.title}</div>
+                      <div className="c-meta">{metaLine(w)}</div>
+                    </button>
+                    {i === rowEnd ? renderExpand() : null}
+                  </Fragment>
+                );
+              })
+            )}
+          </div>
+          <p className="foot-note">片库、封面与搜索结果来自 kanju42.com 的实时接口；视频由两端浏览器各自直连源站 CDN 播放，书房服务器只同步进度、选集与聊天。</p>
+        </section>
+      </div>
+
+      <div id="snack" className={snack ? 'on' : ''} role="status" aria-live="polite">{snack}</div>
+    </div>
+  );
+}

@@ -2,7 +2,7 @@
 
 双人异地实时同步共读 Web 应用（移动端优先，桌面端自适应）。
 支持 **EPUB / TXT（服务端自动转 EPUB 并分章）/ PDF**；任意一方翻页，另一方实时跟随到同一内容位置；共享划线、想法、书签、标签，单条可设为仅自己可见。
-主界面底部三栏「书架 / 娱乐 / 我的」：书架负责书与进度（最近打开置顶、已读完朱印、管理/移出书籍），我的负责资料、密码与书房管理（邀请码、退出、换房、成员实时在线状态），娱乐天地是未来一起玩游戏/看视频的固定入口（当前为占位页）。
+主界面底部三栏「书架 / 娱乐 / 我的」：书架负责书与进度（最近打开置顶、已读完朱印、管理/移出书籍），我的负责资料、密码与书房管理（邀请码、退出、换房、成员实时在线状态），娱乐天地是轻娱乐入口：「一起看视频」已开放——不另建房间，直接复用书房连接，两个人可以一起看 kanju42.com 的电视剧 / 电影 / 综艺 / 动漫（同步进度、选集换线、同源搜索、弹幕式聊天）；「一起玩游戏」仍为占位卡。
 
 ## 目录结构
 
@@ -10,6 +10,8 @@
 readtogether/
 ├─ server/                 Node.js 后端（Fastify + Socket.IO；Postgres/SQLite 双模）
 │  ├─ index.js             路由、实时同步、静态托管
+│  ├─ watch.js             一起看视频：观看状态 / 控制 / 片库代理 / 聊天（挂在书房房间下）
+│  ├─ kanju.js             kanju42.com 适配层：HMAC 签名、目录/搜索/选集/线路/取流、封面代理
 │  ├─ db.js                Postgres（DATABASE_URL）或 node:sqlite 表结构与异步查询封装
 │  ├─ storage.js           U3/S3 对象存储或本地磁盘双模（书籍与封面）
 │  ├─ auth.js              scrypt 密码、Cookie 会话
@@ -17,14 +19,15 @@ readtogether/
 │  └─ txt2epub.js          TXT → EPUB（识别"第X章/节/回/则…"自动分章）
 ├─ web/                    前端（React 18 + TypeScript + Vite + epub.js + pdf.js）
 │  └─ src/
-│     ├─ pages/            登录、建房/加入、Home（底部三栏）、书架、娱乐天地、我的（资料/密码/书房管理）
+│     ├─ pages/            登录、建房/加入、Home（底部三栏）、书架、娱乐天地、一起看视频（Watch.tsx）、我的（资料/密码/书房管理）
 │     ├─ reader/           阅读器（EPUB / PDF）、划线工具条、笔记/目录/设置面板
 │     └─ styles.css        设计系统（纸白/米黄/护眼/夜间四主题）
 ├─ scripts/
 │  ├─ sampleBooks.mjs      生成公版古诗文样书（EPUB/TXT/PDF）
 │  ├─ seed.mjs             通过真实 API 写入演示账号、书房、样书
-│  └─ e2e.mjs              无头 Edge 端到端验证 + 手机视口截图
-└─ screenshots/            e2e 输出效果图与 e2e-results.json
+│  ├─ e2e.mjs              无头 Edge 端到端验证 + 手机视口截图
+│  └─ e2e-watch.mjs        一起看视频双账号端到端验证（同步播放 / 换线 / 切集 / 聊天弹幕 / 搜索 / 窄屏）
+└─ screenshots/            e2e 输出效果图与 e2e-results.json / watch-e2e-results.json
 ```
 
 ## 本地运行
@@ -61,11 +64,21 @@ node scripts/e2e.mjs           # 无头 Edge，两个独立会话（林溪 / 苏
 - **阅读手势**：EPUB 轻点右侧/左侧翻页、中间轻点浮出/收起菜单、左右滑动翻页、键盘方向键翻页；PDF 中间点按浮出/收起菜单、两侧热区翻页
 - **阅读中底部常驻状态**：菜单收起时底部始终显示「跟随中 / 恢复跟随」开关与对方“在线 / 离线 + 进度”；苏木进入同一本书变“在线”、离开阅读页变“离线”、重新进入又恢复“在线”，全程无需点中间菜单
 - **书房在线状态**：林溪在「我的 → 书房管理」看到两人均“在线”；苏木关闭页面后实时变“离线”，重新打开后恢复“在线”
-- **底部三栏 / 娱乐天地 / 我的**：三栏切换、娱乐占位页、编辑昵称与头像配色
+- **底部三栏 / 娱乐天地 / 我的**：三栏切换、娱乐天地（一起看视频入口卡片与「西窗烛」页脚；原占位页已升级）、编辑昵称与头像配色
 - **换书房 / 退出 / 第三位用户**：苏木退出旧书房新建“周末书房”；无书房的陈默在 Gate 页输码加入；陈默在「我的」输码先退出周末书房再加入晚间书房；退出书房回到 Gate 页；修改密码后旧密码失效、新密码可登录
 - **暂停跟随 / 恢复跟随**：暂停时不被带走并显示对方进度，恢复后回到对方位置
 - **PDF 按页同步**：苏木翻到第 2 页 → 林溪同步到第 2 页
 - **TXT 自动分章**：转换后的目录三章
+
+### 一起看视频 · 双账号端到端验证
+
+```bash
+# 建议用独立测试库，避免污染 data/readtogether.db（测试库里 lin 与 chen 需在同一书房，并清空 watch_state / watch_messages）
+DEMO_MODE=1 DATABASE_FILE=<测试库副本> npm start
+node scripts/e2e-watch.mjs
+```
+
+无头 Edge 两个独立会话（林小溪 / 陈默）走完：娱乐天地（无标题区、底部「西窗烛」、入口卡片）→ 进入观看页（待机黑屏、片库、真实封面、布局）→ 双人在线 → 展开选集 / 选源 → 起播并同步（两端 `<video>` 实际播放、偏差 ≤ 2s）→ 暂停 / 继续 → 拖动进度条同步 → 切 m3u8 备用线（hls.js）再切回官方线 → 下一集 → 聊天与弹幕 → 布局切换（直播式侧栏 / 视频下方）→ 搜索「繁花」→ 陈默返回再进入自动播放当前集 → 430px 窄屏无溢出 → 返回书房。结果写入 `screenshots/watch-e2e-results.json`，截图 `29-`～`38-`。注意源站第三方线路会轮换且个别线路本身失效，脚本会自动跳过已知失效线路。
 
 ## 关键设计
 
@@ -102,6 +115,17 @@ node scripts/e2e.mjs           # 无头 Edge，两个独立会话（林溪 / 苏
 - 排序按“我最近打开/翻页的时间”倒序（`progress.opened_at` / `updated_at` / `finished_at`），没碰过的书按导入时间倒序；`POST /api/books/:id/opened` 在打开书时静默记录，不广播、不带动对方。继续阅读卡则取双方最近打开/翻动的那本。
 - 读完判定：EPUB/TXT 到最后一页（`location.atEnd`）或 PDF 到最后一页即进度记 100%，`saveProgress` 自动写入 `finished_at`；也可在阅读设置里手动标记/取消（`POST /api/books/:id/finished`）。封面右下角与继续阅读卡显示朱印“已读完”。
 
+### 一起看视频（复用书房，不另建房间）
+
+入口在「娱乐天地 → 一起看视频」（`#/watch`）。外层书房 UI 不动，进入后是独立的观看层：黑色播放框（空闲待机 / 有人放片就播，含进度条、在线头像、同步胶囊与「一键对齐」、静音、全屏、下一集）+ 片库（电视剧 / 电影 / 综艺 / 动漫，实时来自 kanju42.com，带同源搜索）+ 播放框下方的 B 站直播式聊天框（彩色昵称、无气泡行内、进房/开播/切集/换线系统提示、弹幕横飘；可切「直播式侧栏」与播放器并排）。
+
+- **服务端是唯一真实来源**：`watch_state`（每个书房一行）保存 `{workId,title,kind,year,poster,remarks,episodeCount,episode,episodeTitle,episodeToken,lineKey,lineLabel,lineKind,url,urlExpiresAt,position,playing,updatedAt,rev,updatedBy}`；每次操作 `rev+1`、更新 `position/updatedAt` 后向 `room:{roomId}` 广播 `watch:state {state, serverNow}`。客户端按 `expected = position + (playing ? (serverNow - updatedAt)/1000 : 0)` 算当前应处位置（用服务器时钟偏移校正）：偏差 >1.5s 显示告警与「一键对齐」，600ms 巡检连续两次 >2.2s 自动 seek 回正；程序化 seek/pause 用 `applyingUntil` 抑制上报防回环。预期进度会被片长钳制，避免长时间挂起的“播放中”状态算出离谱偏差。`ensureFresh` 在带签名的地址过期前 90s 重新解析同一线路。
+- **控制接口**：`POST /api/watch/control {action}`：`start {workId,episode,lineKey}`（起播，进度归零）、`episode {episode}`（切集，优先沿用当前线路，失败回退默认线）、`line {lineKey}`（换线路，保留进度）、`play|pause|seek {position}`。查询类：`GET /api/watch/state|catalog|search|detail|lines|img|messages`。全部要求已加入书房。
+- **片源适配（server/kanju.js）**：kanju42.com 的 `/v1/*` 接口需 HMAC-SHA256 签名（`METHOD\npath+query\ntimestamp\nnonce`，密钥来自其前端 bundle）。`getCatalog / searchCatalog / getEpisodes` 带 TTL 内存缓存（目录 30 分钟、搜索 3 分钟、选集 25 分钟、线路 10 分钟，已解析地址按 `x-expires` 缓存）；`resolvePlay` 把官方线路 ticket 换成带时效签名的 CDN 地址（mp4），第三方备用线路直接返回 m3u8 直链；`/api/watch/img` 是封面代理（https + 域名白名单 + 12 小时缓存）。源站每次返回的第三方线路会轮换、个别线路本身已失效：`resolvePlay` 找不到所选线路时回退到默认线路，前端按服务端返回的线路名提示。
+- **播放与兼容**：官方线是 mp4（`<video>` 直连）；第三方备用线是 m3u8，统一走 `hls.js`（Edge/Chromium 声称支持原生 HLS 但实际不可靠）。`web/index.html` 的 `<meta name="referrer" content="no-referrer">` 是必须的——官方 CDN 会 403 带 Referer 的请求（`referrerpolicy` 属性对媒体请求无效）。浏览器拦截有声自动播放时自动静音起播并显示「点此开启声音」。加载失败时每条「作品|集|线路」只让服务端重解析一次，再失败显示错误层与重试/换线路。切集需服务端重新解析线路、慢时可达十几秒，按钮转圈并提示「正在切到…」防止重复点击。
+- **聊天**：`watch_messages` 每书房保留最近 200 条；Socket `watch:hello`（回执后本端插入进房提示并广播 `watch:notice`）、`watch:chat`（250ms 限频）→ 广播 `watch:chat`。路由用 hash `#/watch`，从书房进入后点「书房」返回 `#/`。
+- **限制**：片源来自第三方聚合站 kanju42.com，仅供自用学习；第三方 m3u8 线路的稳定性不由本站保证；观看页依赖浏览器允许跨域直连源站 CDN（源站已返回 `Access-Control-Allow-Origin: *`）。
+
 ### 数据模型（server/db.js）
 
 users(含 avatar_color) / sessions / rooms(6 位邀请码，最多 2 人) / room_members / books / progress(user+book 唯一；含 finished_at、opened_at) / annotations
@@ -128,4 +152,4 @@ users(含 avatar_color) / sessions / rooms(6 位邀请码，最多 2 人) / room
 
 - 读书统计 / 连续天数、全文搜索、查词翻译、PWA 离线缓存。
 - 一起玩游戏：娱乐天地页已留入口与占位卡；后续复用同一 Socket.IO 房间，加 `game:*` 事件即可。
-- 一起看视频：自己手里的 mp4 / 直链可行（复用房间同步 play/pause/seek）；爱奇艺/腾讯/B站等受 DRM 与跨域限制，网页端不可行。
+- 一起看视频（已上线基础版）：可继续加 追剧收藏 / 播放列表 / 弹幕样式与屏蔽词 / 当前线路失效时自动顺延下一条 / 选集预取；爱奇艺/腾讯/B站等受 DRM 与跨域限制，网页端不可行。
