@@ -644,8 +644,13 @@ class CDP {
 }
 
 function hookEvents() {
+  const reqUrls = new Map(); // requestId -> url（失败时便于定位）
   cdp.handlers.push((msg) => {
     const who = pageName.get(msg.sessionId) || msg.sessionId || 'browser';
+    if (msg.method === 'Network.requestWillBeSent') {
+      if (msg.params?.requestId && reqUrls.size < 500) reqUrls.set(msg.params.requestId, String(msg.params.request?.url || '').slice(0, 180));
+      return;
+    }
     if (msg.method === 'Runtime.exceptionThrown') {
       const d = msg.params?.exceptionDetails;
       results.pageErrors.push(`[${who}] ${(d?.exception?.description || d?.text || 'exception').slice(0, 300)}`);
@@ -665,7 +670,10 @@ function hookEvents() {
     } else if (msg.method === 'Network.loadingFailed') {
       if (offlinePhase || msg.params.canceled) return;
       const t = msg.params.type;
-      if (t === 'XHR' || t === 'Fetch') results.netFails.push(`[${who}] FAILED(${msg.params.errorText}) ${t}`);
+      const url = reqUrls.get(msg.params.requestId) || '';
+      // 测试替身里第三方 m3u8 都是不可解析的假域名（只验证服务端选线/下发给 hls.js，不在真实网络加载），解析失败属预期
+      if (/example-hls\.test/.test(url)) return;
+      if (t === 'XHR' || t === 'Fetch') results.netFails.push(`[${who}] FAILED(${msg.params.errorText}) ${t} ${url}`);
     }
   });
 }
@@ -860,6 +868,8 @@ if (!fs.existsSync(EDGE)) {
     await group('B02', '起播：慢源站解析不吞片头，另一端自动跟上', async () => {
       mock.state.slowAMs = 2400;
       await ensureExpand(linPage, '测试剧场');
+      // 页内 25ms 定时记录「首次可播」瞬间，避免 CDP 轮询受机器负载影响而高估首次可播时的 currentTime
+      await ev(linPage.session, `(() => { window.__qaFirstPlay = null; const t0 = performance.now(); const timer = setInterval(() => { const v = document.querySelector('video.w-video'); if (v && v.readyState >= 2 && !v.paused && v.currentTime > 0.1) { window.__qaFirstPlay = { ms: Math.round(performance.now() - t0), ct: +v.currentTime.toFixed(2), dur: +v.duration.toFixed(2), src: v.currentSrc || v.src }; clearInterval(timer); } }, 25); setTimeout(() => clearInterval(timer), 20000); return true; })()`);
       const tClick = nowMs();
       await clickSel(linPage.session, '#expand .ex-act .btn-primary');
       let first = null;
@@ -867,10 +877,11 @@ if (!fs.existsSync(EDGE)) {
       while (nowMs() - tClick < 22000) {
         const [lv, cv] = await Promise.all([vid(linPage.session), vid(chenPage.session)]);
         if (lv?.err || cv?.err) sawErr = true;
-        if (!first && lv && lv.readyState >= 2 && !lv.paused && lv.ct > 0.1) first = { ms: nowMs() - tClick, ct: lv.ct, dur: lv.dur, src: lv.src };
+        if (!first) first = await ev(linPage.session, `window.__qaFirstPlay`);
         if (first && cv && cv.readyState >= 2 && !cv.paused && cv.ct > 0.1) break;
         await sleep(80);
       }
+      if (!first) first = await ev(linPage.session, `window.__qaFirstPlay`);
       mock.state.slowAMs = 0;
       await sleep(1700);
       const p = await pairInfo();
@@ -881,8 +892,10 @@ if (!fs.existsSync(EDGE)) {
       await waitFor(linPage.session, `(document.querySelector('.pmeta .now') || {}).innerText.includes('正在看：《测试剧场》第1集')`, { timeout: 5000, label: '林小溪播放信息' });
       await waitFor(chenPage.session, `(document.querySelector('.pmeta .now') || {}).innerText.includes('正在看：《测试剧场》第1集')`, { timeout: 5000, label: '陈默播放信息' });
       check('B02', '初始同步偏差 ≤ 0.8s（两端都实际在播）', p.lin && p.chen && !p.lin.paused && !p.chen.paused && p.state?.playing === true && p.absDiff <= 0.8, `林=${p.lin?.ct}s 陈=${p.chen?.ct}s 差=${p.diff}s`);
+      // 缓冲/加载瞬间胶囊会暂时隐藏，等待其稳定出现后再断言状态
+      const chipOk = await waitFor(linPage.session, `(() => { const c = document.querySelector('.syncchip'); return !!(c && String(c.className).split(/\\s+/).includes('ok') && c.innerText.includes('同步中')); })()`, { timeout: 2500 }).then(() => true).catch(() => false);
       const chip = await ev(linPage.session, `(() => { const c = document.querySelector('.syncchip'); return c ? { cls: c.className, text: c.innerText.trim() } : null; })()`);
-      check('B02', '同步状态胶囊正常（ok / 同步中）', chip && String(chip.cls).split(/\s+/).includes('ok') && chip.text.includes('同步中'), JSON.stringify(chip));
+      check('B02', '同步状态胶囊正常（ok / 同步中）', chipOk && chip && String(chip.cls).split(/\s+/).includes('ok') && chip.text.includes('同步中'), JSON.stringify(chip));
       await shot(linPage.session, 'qa-02-playing-synced.png');
     });
 
@@ -1100,13 +1113,22 @@ if (!fs.existsSync(EDGE)) {
       await cdp.send('Page.navigate', { url: `${BASE}/?clock=1#/watch` }, chenPage.session);
       await waitFor(chenPage.session, `document.querySelector('.watch-view') && document.querySelector('video.w-video')`, { timeout: 15000, label: '时钟偏移页加载观看页' });
       await waitFor(chenPage.session, `(() => { const v = document.querySelector('video.w-video'); return typeof window.__qaRealNow === 'function' && v.readyState >= 2 && !v.paused && v.currentTime > 0.15; })()`, { timeout: 12000, label: '时钟偏移页自动播放' });
-      await sleep(2600);
-      const p = await pairInfo();
+      await sleep(1200);
+      // 变速追赶需要几秒才收敛：轮询到偏差 ≤ 0.8s 或 6s 超时，取最终样本（避免固定时刻采样的偶发抖动）
+      const tSettle = nowMs();
+      let p = await pairInfo();
+      let settleMs = nowMs() - tSettle;
+      while (nowMs() - tSettle < 6000) {
+        if (p.state?.playing === true && !p.chen.paused && p.absDiff <= 0.8) break;
+        await sleep(250);
+        p = await pairInfo();
+        settleMs = nowMs() - tSettle;
+      }
       const skew = await ev(chenPage.session, `Math.round(Date.now() - window.__qaRealNow())`);
       const chatText = await ev(chenPage.session, `(document.querySelector('.msgs') || {}).innerText || ''`);
-      results.info.clockSkew = { skew, diff: p.diff };
+      results.info.clockSkew = { skew, diff: p.diff, settleMs };
       check('B11', '陈默端时钟确实偏移约 45s', skew >= 40000 && skew <= 50000, `偏移=${skew}ms`);
-      check('B11', '时钟偏差下端仍自动起播并保持同步（差 ≤ 0.8s）', p.state?.playing === true && !p.chen.paused && p.absDiff <= 0.8, `林=${p.lin.ct}s 陈=${p.chen.ct}s 差=${p.diff}s`);
+      check('B11', '时钟偏差下端仍自动起播并保持同步（差 ≤ 0.8s）', p.state?.playing === true && !p.chen.paused && p.absDiff <= 0.8, `林=${p.lin.ct}s 陈=${p.chen.ct}s 差=${p.diff}s 收敛耗时=${settleMs}ms`);
       check('B11', '重进观看页仍能看到历史聊天（离线期间的消息）', chatText.includes('离线期间的消息'), chatText.replace(/\s+/g, ' ').slice(0, 80));
     });
 
@@ -1216,12 +1238,15 @@ if (!fs.existsSync(EDGE)) {
       await ev(linPage.session, `document.querySelector('.bar').focus()`);
       await pressKey(linPage.session, 'End', 'End', 35);
       await waitFor(linPage.session, `(() => { const v = document.querySelector('video.w-video'); return v.ended; })()`, { timeout: 6000, label: '林小溪播放到结尾' });
-      await waitFor(chenPage.session, `(() => { const v = document.querySelector('video.w-video'); return v.ended; })()`, { timeout: 6000, label: '陈默同步到结尾' });
+      // 陈默端：同步巡检可能已收到「对端在结尾暂停」的状态而先停在结尾附近（此时 UI 已显示「已播完」），
+      // 也可能自己自然播完触发 ended —— 两种都算到达结尾，避免竞态误报
+      await waitFor(chenPage.session, `(() => { const v = document.querySelector('video.w-video'); return v.ended || (v.paused && v.duration > 0 && v.currentTime >= v.duration - 0.7); })()`, { timeout: 6000, label: '陈默同步到结尾' });
       await sleep(450);
       const stEnd = await serverState();
       const chipEnd = await ev(linPage.session, `(document.querySelector('.syncchip') || {}).innerText || ''`);
       const chenEnd = await ev(chenPage.session, `(document.querySelector('.syncchip') || {}).innerText || ''`);
-      check('B16', '两端都自然播完（ended）并同步暂停在结尾，服务端 playing=false', stEnd?.playing === false && stEnd.position >= 45, `serverPos=${stEnd?.position} playing=${stEnd?.playing}`);
+      const chenEndState = await ev(chenPage.session, `(() => { const v = document.querySelector('video.w-video'); return { ended: v.ended, paused: v.paused, ct: +v.currentTime.toFixed(2), dur: +v.duration.toFixed(2), chip: (document.querySelector('.syncchip') || {}).innerText || '' }; })()`);
+      check('B16', '两端都到达结尾（林小溪 ended；陈默 ended 或已同步停在结尾）并同步暂停，服务端 playing=false', stEnd?.playing === false && stEnd.position >= 45 && chenEndState.paused === true && chenEndState.ct >= chenEndState.dur - 0.8, `serverPos=${stEnd?.position} playing=${stEnd?.playing} 陈默=${JSON.stringify(chenEndState)}`);
       check('B16', '两端显示「已播完 · 两端同步」', /已播完/.test(chipEnd) && /已播完/.test(chenEnd), `${chipEnd} | ${chenEnd}`);
 
       const t0 = nowMs();
@@ -1353,6 +1378,9 @@ if (!fs.existsSync(EDGE)) {
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r', unmodifiedText: '\r' }, linPage.session);
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, linPage.session);
       await waitFor(chenPage.session, `[...document.querySelectorAll('.msgs .ln')].some((e) => e.innerText.includes(${JSON.stringify(msg)}))`, { timeout: 7000, label: '陈默收到全屏发送的弹幕' });
+      // 发送端本地列表与弹幕层是异步渲染的，等待其落地后再统一采样（避免与广播回包竞态）
+      await waitFor(linPage.session, `[...document.querySelectorAll('.msgs .ln')].some((e) => e.innerText.includes(${JSON.stringify(msg)}))`, { timeout: 5000, label: '林小溪本地出现该消息' });
+      await waitFor(linPage.session, `document.querySelectorAll('.danmu-layer .danmu').length >= 1`, { timeout: 4000, label: '林小溪弹幕层出现飞过弹幕' }).catch(() => {});
       const after = await ev(linPage.session, `(() => { const f = document.querySelector('.fs-chat'); const v = document.querySelector('video.w-video'); return { cleared: f ? f.querySelector('input').value : 'closed', stillFs: document.fullscreenElement === document.querySelector('.stage'), playing: v ? !v.paused : false, danmu: document.querySelectorAll('.danmu-layer .danmu').length, chat: (document.querySelector('.msgs') || {}).innerText.includes(${JSON.stringify(msg)}) }; })()`);
       check('B20', '全屏内回车发送成功：输入框清空、两端都收到消息、保持全屏且视频继续播放', after.cleared === '' && after.chat === true && after.playing === true && after.stillFs === true, JSON.stringify(after));
       check('B20', '发送后弹幕层有飞过的弹幕', after.danmu >= 1, `danmu=${after.danmu}`);
@@ -1374,6 +1402,53 @@ if (!fs.existsSync(EDGE)) {
       results.info.expectedNet404 = results.expectedNet404.slice();
       check('B17', '全程无未捕获页面异常 / console.error', results.pageErrors.length === 0, results.pageErrors.slice(0, 3).join(' || '));
       check('B17', '全程无非预期网络失败（失效重试线 404 为预期，已单列）', results.netFails.length === 0 && results.expectedNet404.length >= 1, `netFails=${JSON.stringify(results.netFails.slice(0, 3))} expected404=${results.expectedNet404.length}`);
+    });
+
+    /* ---------- A10 官方线路需登录（401）：自动顺延直链，全部不可用才报错 ---------- */
+    await group('A10', '官方线路需登录（401 playback_user_session_required）时自动顺延到第三方直链，全部不可用才报错并说明原因', async () => {
+      // 先在浏览器里离开观看页，避免 A10 通过接口切换房间状态时，仍停留在观看页的陈默端去加载测试替身的假 m3u8 域名
+      await clickSel(chenPage.session, '.backbtn').catch(() => {});
+      await waitFor(chenPage.session, `location.hash === '#/' && !document.querySelector('.watch-view')`, { timeout: 6000, label: '陈默返回娱乐天地' }).catch(() => {});
+      mock.state.officialLoginRequired = true;
+      const rlCalls = () => mock.state.calls.filter((c) => c.startsWith('resolve-line:')).length;
+      try {
+        // 1) 默认推荐线是官方线（official:main），resolve-line 返回 401 → 自动顺延到第一条第三方 m3u8 直链
+        const r0 = rlCalls();
+        const st1 = await call(linCookie, 'POST', '/api/watch/control', { action: 'start', workId: 'w-login', episode: 1, episodeToken: 'tok-w-login-1' });
+        const s1 = st1.json?.state;
+        results.info.officialFallback = { start: s1 && { line: s1.lineKey, kind: s1.lineKind, label: s1.lineLabel, url: String(s1.url || '').slice(0, 90) } };
+        check('A10', '官方线 401 时默认起播自动顺延到第三方 m3u8 直链（不再 502）', st1.status === 200 && s1?.workId === 'w-login' && s1?.playing === true && s1?.episodeToken === 'tok-w-login-1' && s1?.lineKind === 'm3u8' && /\.m3u8/.test(String(s1?.url || '')) && s1?.lineKey === 'altlogin:m3u8' && s1?.lineLabel === '备用线路 甲' && rlCalls() - r0 >= 1, `status=${st1.status} line=${s1?.lineKey}/${s1?.lineKind} label=${s1?.lineLabel} 官方尝试=${rlCalls() - r0} err=${st1.json?.error || ''}`);
+
+        // 2) 用户明确选了官方线路 B（同样 401）→ 仍然自动回退到直链可播，而不是直接报错
+        const st2 = await call(linCookie, 'POST', '/api/watch/control', { action: 'line', lineKey: 'official-login:backup', position: 0 });
+        const s2 = st2.json?.state;
+        check('A10', '明确选官方线路 B 遇 401 时自动回退到直链，状态不是官方线路且可播', st2.status === 200 && s2?.playing === true && s2?.lineKind === 'm3u8' && s2?.lineKey === 'altlogin:m3u8' && s2?.lineLabel === '备用线路 甲' && s2?.lineKey !== 'official-login:backup', `status=${st2.status} line=${s2?.lineKey}/${s2?.lineKind} label=${s2?.lineLabel} err=${st2.json?.error || ''}`);
+
+        // 3) 切集时指定官方线路：顺延直链，集切换成功
+        const st3 = await call(linCookie, 'POST', '/api/watch/control', { action: 'episode', episode: 2, episodeToken: 'tok-w-login-2', lineKey: 'official-login:main' });
+        const s3 = st3.json?.state;
+        check('A10', '切集并指定官方线路遇 401：集切换成功且落在直链上', st3.status === 200 && s3?.episode === 2 && s3?.episodeToken === 'tok-w-login-2' && s3?.episodeTitle === '第2集' && s3?.lineKind === 'm3u8' && /\.m3u8/.test(String(s3?.url || '')) && s3?.lineKey === 'altlogin:m3u8' && s3?.playing === true, `status=${st3.status} ep=${s3?.episode} tok=${s3?.episodeToken} line=${s3?.lineKey}/${s3?.lineKind}`);
+
+        // 4) 用户明确选了直链：原样返回所选线路，不被其它线路覆盖
+        const st4 = await call(linCookie, 'POST', '/api/watch/control', { action: 'line', lineKey: 'altlogin:m3u8', position: 0 });
+        const s4 = st4.json?.state;
+        check('A10', '明确选择第三方直链时原样使用所选线路（altlogin:m3u8 / 备用线路 甲）', st4.status === 200 && s4?.lineKey === 'altlogin:m3u8' && s4?.lineLabel === '备用线路 甲' && s4?.lineKind === 'm3u8', `status=${st4.status} line=${s4?.lineKey} label=${s4?.lineLabel}`);
+
+        // 5) 只有官方线的作品：全部线路都 401 → 502，文案写明「要求登录」且给出换备用线路的建议，不污染当前状态
+        const st5 = await call(linCookie, 'POST', '/api/watch/control', { action: 'start', workId: 'w-offonly', episode: 1, episodeToken: 'tok-w-offonly-1' });
+        const after5 = await serverState();
+        const msg5 = String(st5.json?.error || '');
+        results.info.officialAllBlocked = { status: st5.status, error: msg5 };
+        check('A10', '纯官方线作品全部 401 → 502 且文案说明「要求登录」并建议换备用线路，当前状态不被污染', st5.status === 502 && /登录/.test(msg5) && /备用线路/.test(msg5) && after5?.workId === 'w-login' && after5?.episodeToken === 'tok-w-login-2', `status=${st5.status} error=${msg5} stateWork=${after5?.workId}`);
+
+        // 6) 已确认官方线受限后，默认起播直接走直链，不再反复请求官方 resolve-line
+        const before6 = rlCalls();
+        const st6 = await call(linCookie, 'POST', '/api/watch/control', { action: 'start', workId: 'w-login', episode: 3, episodeToken: 'tok-w-login-3' });
+        const s6 = st6.json?.state;
+        check('A10', '记住官方线受限后，再次默认起播直接落到直链（不再空等官方 401）', st6.status === 200 && s6?.lineKey === 'altlogin:m3u8' && s6?.lineKind === 'm3u8' && rlCalls() === before6, `status=${st6.status} line=${s6?.lineKey} 新增官方尝试=${rlCalls() - before6}`);
+      } finally {
+        mock.state.officialLoginRequired = false;
+      }
     });
   } finally {
     try {

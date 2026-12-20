@@ -16,6 +16,8 @@
  *   resolveDelayMs   所有 resolve 调用的基础延迟（模拟上游慢）
  *   episodePageSize  选集接口每页最多返回多少条（>0 时强制分页，验证服务端翻页取全集）
  *   failSearchStatus 搜索接口直接返回该 HTTP 状态码（验证 4xx/5xx 的友好错误文案）
+ *   officialLoginRequired 官方线路 resolve-line 一律返回 401 playback_user_session_required（复刻真实源站
+ *                    要求登录后播放、官方线整体不可用的情况，验证服务端自动顺延到第三方直链）
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -25,6 +27,10 @@ const WORKS = [
   { id: 'w-series', title: '测试剧场', kind: 'series', year: 2026, remarks: '全 4 集', episodeCount: 4 },
   { id: 'w-movie', title: '测试电影', kind: 'movie', year: 2025, remarks: '正片', episodeCount: 1 },
   { id: 'w-variety', title: '测试综艺', kind: 'variety', year: 2026, remarks: '全 6 期', episodeCount: 6 },
+  // 官方线需登录场景专用：未在其它用例出现过的全新票据 + 一条第三方直链（验证 401 自动顺延）
+  { id: 'w-login', title: '测试登录限制', kind: 'series', year: 2026, remarks: '全 3 集', episodeCount: 3 },
+  // 纯官方线作品：只有 ticket 线路、没有任何第三方直链，用来验证全部线路都不可用时的错误文案
+  { id: 'w-offonly', title: '测试纯官方线', kind: 'movie', year: 2025, remarks: '正片', episodeCount: 1 },
 ];
 
 // 综艺：同一期号（number）对应多条视频，标题较长 —— 复刻线上综艺选集「同号多集」的数据形态
@@ -75,6 +81,7 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
     resolveDelayMs: 0,
     episodePageSize: 0,
     failSearchStatus: 0,
+    officialLoginRequired: false,
     calls: [],
   };
   let seq = 0;
@@ -89,6 +96,19 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
 
   function lineOptions(token) {
     const suf = epSuffix(token);
+    if (String(token || '').startsWith('tok-w-login')) {
+      return [
+        { provider_id: 'official-login', play_from: 'main', label: '官方线路 A', url_kind: 'mp4', url: 'resolve://tLoginMain', selected: true },
+        { provider_id: 'official-login', play_from: 'backup', label: '官方线路 B', url_kind: 'mp4', url: 'resolve://tLoginBackup' },
+        { provider_id: 'altlogin', play_from: 'm3u8', label: '备用线路 甲', url_kind: 'unknown', url: `https://login-alt.example-hls.test/hls/${suf}/index.m3u8` },
+      ];
+    }
+    if (String(token || '').startsWith('tok-w-offonly')) {
+      return [
+        { provider_id: 'official-only', play_from: 'main', label: '官方线路 A', url_kind: 'mp4', url: 'resolve://tOffMain', selected: true },
+        { provider_id: 'official-only', play_from: 'backup', label: '官方线路 B', url_kind: 'mp4', url: 'resolve://tOffBackup' },
+      ];
+    }
     return [
       { provider_id: 'official', play_from: 'main', label: '官方线路 A', url_kind: 'mp4', url: 'resolve://tA', selected: true },
       { provider_id: 'official', play_from: 'backup', label: '官方线路 B', url_kind: 'mp4', url: 'resolve://tB' },
@@ -181,6 +201,15 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
         const body = await readBody(req);
         const ticket = String(body.ticket || '');
         state.calls.push(`resolve-line:${ticket}`);
+        if (state.officialLoginRequired) {
+          // 复刻真实源站：官方 ticket 需要登录源站账号，未登录一律 401 playback_user_session_required
+          return sendJson(res, 401, {
+            statusCode: 401,
+            code: 'playback_user_session_required',
+            state: 'login_required',
+            message: '该内容需要登录后播放',
+          });
+        }
         if (ticket === 'tA' && state.slowAMs) await sleep(state.slowAMs);
         if (state.resolveDelayMs) await sleep(state.resolveDelayMs);
         if (ticket === 'tStall') {

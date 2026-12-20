@@ -85,9 +85,17 @@ async function upstreamJson(pathWithQuery, opts = {}) {
       if (r.status >= 200 && r.status < 300 && r.data) return r.data;
       // 把源站状态码翻译成「发生了什么 + 怎么办」的提示：4xx 不重试；5xx 重试一次
       const st = r.status;
+      const upCode = String(r.data?.code || '');
+      const upState = String(r.data?.state || '');
       let msg;
       let status;
-      if (st === 404) {
+      let code = '';
+      if (st === 401 || upCode === 'playback_user_session_required' || upState === 'login_required') {
+        // 源站官方线路（resolve-line）要求登录源站账号后才能播放：resolver 会据此跳过官方线改用直链
+        status = 502;
+        code = 'playback_user_session_required';
+        msg = '片源站要求登录后才能播放这条线路（401），请换一条备用线路试试';
+      } else if (st === 404) {
         status = 404;
         msg = '片源站没有这部片或这一集了（404），请换一部片或刷新片库再试';
       } else if (st === 429) {
@@ -101,7 +109,8 @@ async function upstreamJson(pathWithQuery, opts = {}) {
         msg = `片源站暂时拒绝了请求（${st}），请稍后重试，或换一条线路`;
       }
       lastErr = new WatchError(msg, status);
-      if (st < 500) break;
+      lastErr.code = code || upCode || String(st);
+      if (st < 500 || code === 'playback_user_session_required') break;
     } catch (err) {
       if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
         lastErr = new WatchError('片源站响应超时（504），请稍后重试，或换一条线路', 504);
@@ -364,32 +373,26 @@ export async function getLines(episodeToken, { force = false } = {}) {
   return cached(key, 10 * 60 * 1000, fetchLines);
 }
 
-/**
- * 取可播地址：官方线路走 resolve-line 换带签名 CDN 地址；m3u8 备用线路直接用源站给的直链。
- * force=true 时绕过线路列表与票据地址缓存，重新向源站解析（客户端点重试或换线时使用）。
- */
-export async function resolvePlay(episodeToken, preferredKey, { force = false } = {}) {
-  const token = String(episodeToken || '').trim();
-  const { lines } = await getLines(token, { force });
-  if (!lines.length) throw new WatchError('这部片暂时没有可用的线路，请换一部片或稍后再试', 404);
-  const pick =
-    (preferredKey && lines.find((l) => l.key === preferredKey)) ||
-    lines.find((l) => l.selected) ||
-    lines[0];
-  if (pick.mode === 'direct') {
-    return { url: pick.url, kind: pick.kind, lineKey: pick.key, lineLabel: pick.label, expiresAt: null };
-  }
-  const cacheKey = `play:${pick.ticket}`;
+// 官方线路可能因源站策略（例如要求登录源站账号后播放，resolve-line 返回 401 playback_user_session_required）
+// 整体不可用：记住最近一次确认时间，短时间内直接优先第三方直链，避免每次起播/切集都白等一次 401。
+let officialLoginBlockedUntil = 0;
+
+async function resolveTicket(l, force) {
+  const cacheKey = `play:${l.ticket}`;
   const hit = force ? undefined : cacheGet(cacheKey);
   if (hit) return hit;
   const r = await upstreamJson('/v1/playback/resolve-line?view=compact', {
     method: 'POST',
-    body: { ticket: pick.ticket },
+    body: { ticket: l.ticket },
     timeout: 30000,
   });
   const line = r?.line || {};
   const url = typeof line.url === 'string' ? line.url : '';
-  if (!url || url.startsWith('resolve://')) throw new WatchError('这条线路暂时解析不出播放地址，请换一条线路试试', 502);
+  if (!url || url.startsWith('resolve://')) {
+    const e = new WatchError('这条线路暂时解析不出播放地址，请换一条线路试试', 502);
+    e.code = 'line_unresolved';
+    throw e;
+  }
   let expiresAt = null;
   try {
     const exp = Number(new URL(url).searchParams.get('x-expires'));
@@ -398,13 +401,62 @@ export async function resolvePlay(episodeToken, preferredKey, { force = false } 
   const out = {
     url,
     kind: /\.m3u8(\?|$)/i.test(url) || line.url_kind === 'm3u8' ? 'm3u8' : 'mp4',
-    lineKey: pick.key,
-    lineLabel: pick.label,
+    lineKey: l.key,
+    lineLabel: l.label,
     expiresAt,
   };
   const ttl = expiresAt ? Math.max(30_000, expiresAt - Date.now() - 120_000) : 8 * 60 * 1000;
   cacheSet(cacheKey, out, ttl);
   return out;
+}
+
+/**
+ * 取可播地址：官方线路走 resolve-line 换带签名 CDN 地址；m3u8 备用线路直接用源站给的直链。
+ * force=true 时绕过线路列表与票据地址缓存，重新向源站解析（客户端点重试或换线时使用）。
+ *
+ * 容错：所选线路解析失败（官方线 401 需登录、票据过期、单条线路异常）时自动顺延到其它线路
+ * （用户指定/推荐 → 第三方 m3u8 直链 → 其余官方线），全部失败才报错，避免一条坏线路导致整集播不了。
+ */
+export async function resolvePlay(episodeToken, preferredKey, { force = false } = {}) {
+  const token = String(episodeToken || '').trim();
+  const { lines } = await getLines(token, { force });
+  if (!lines.length) throw new WatchError('这部片暂时没有可用的线路，请换一部片或稍后再试', 404);
+  const preferred = (preferredKey && lines.find((l) => l.key === preferredKey)) || null;
+  const selected = lines.find((l) => l.selected) || lines[0];
+  const loginBlocked = officialLoginBlockedUntil > Date.now();
+  const ordered = [];
+  const add = (l) => {
+    if (l && !ordered.includes(l)) ordered.push(l);
+  };
+  if (preferred) add(preferred);
+  if (!loginBlocked) add(selected);
+  // 直链无需再向源站解析，官方受限或解析失败时优先用它们兜底
+  for (const l of lines) if (l.mode === 'direct') add(l);
+  // 官方线放最后：已知需要登录时只在没有直链可用（或用户明确指定）时才会再尝试
+  for (const l of lines) if (l.mode !== 'direct') add(l);
+
+  let lastErr = null;
+  let officialTries = 0;
+  const hasDirect = lines.some((l) => l.mode === 'direct' && l.url);
+  for (const l of ordered) {
+    if (l.mode === 'direct') {
+      if (l.url) return { url: l.url, kind: l.kind, lineKey: l.key, lineLabel: l.label, expiresAt: null };
+      continue;
+    }
+    // 用户明确指定的线路总试一次；有直链兜底时，其余官方线在已确认「需要登录」或已失败 3 次后不再逐个尝试
+    // （没有直链可用时必须把官方线试完，才能给出准确的失败原因）
+    const explicit = l === preferred || (!preferred && l === selected);
+    if (!explicit && hasDirect && (officialLoginBlockedUntil > Date.now() || officialTries >= 3)) continue;
+    officialTries += 1;
+    try {
+      return await resolveTicket(l, force);
+    } catch (e) {
+      lastErr = e;
+      if (e?.code === 'playback_user_session_required') officialLoginBlockedUntil = Date.now() + 5 * 60 * 1000;
+    }
+  }
+  if (lastErr) throw lastErr;
+  throw new WatchError('这部片暂时没有可用的线路，请换一部片或稍后再试', 404);
 }
 
 /* ------------------------------ 封面代理 ------------------------------ */
