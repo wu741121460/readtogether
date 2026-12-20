@@ -114,6 +114,8 @@ const DRIFT_SOFT_OFF = 0.08;
 const DRIFT_HARD = 0.85;
 const DRIFT_STRIKES = 2;
 const RATE_MAX = 0.12;
+// 全屏播放中无操作多久后自动收起进度条/控制栏/弹幕输入框（毫秒）
+const FS_CTL_HIDE_MS = 3500;
 
 /* ------------------------------ 小工具 ------------------------------ */
 
@@ -267,6 +269,12 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const [muted, setMuted] = useState(false);
   const [mutedByPolicy, setMutedByPolicy] = useState(false);
   const [isFs, setIsFs] = useState(false);
+  // 全屏沉浸看护：播放中一段时间无操作自动收起进度条/控制栏/弹幕框，点一下屏幕（或移动鼠标、按键）重新出现
+  const [fsIdle, setFsIdle] = useState(false);
+  const fsIdleRef = useRef(false);
+  const fsWakeRef = useRef<() => void>(() => {});
+  const fsActiveAtRef = useRef(0); // 最近一次用户操作（或非播放态结束）的时间
+  const fsCanHideRef = useRef(false);
 
   const expectedOf = useCallback((s: WatchState | null, at = Date.now()): number => {
     if (!s) return 0;
@@ -1524,6 +1532,51 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const nowMain = watch ? `正在看：《${watch.title}》${watch.episodeTitle} · ${watch.lineLabel}` : '还没有人放片 · 从下面挑一部开播';
   const catLabel = CATS.find((c) => c.key === tab)?.label || '电视剧';
 
+  // 全屏沉浸：播放中 3.5 秒无操作 → 进度条 / 控制栏 / 标题栏 / 弹幕输入框一起淡出；
+  // 暂停、拖拽进度、缓冲/卡顿、出错或正在输入弹幕时不收起（参考 B 站/YouTube 全屏播放器的行为）。
+  // 用「最近操作时间 + 定时检查」而不是每次状态变化重置定时器，避免缓冲抖动把自动隐藏一直往后推。
+  fsCanHideRef.current = !!watch?.playing && !dragging && !chatText && !stallSlow && !mediaError && !mediaLoading && !buffering;
+  useEffect(() => {
+    if (!isFs) {
+      fsIdleRef.current = false;
+      setFsIdle(false);
+      return;
+    }
+    fsActiveAtRef.current = Date.now();
+    const wake = () => {
+      fsActiveAtRef.current = Date.now();
+      if (fsIdleRef.current) {
+        fsIdleRef.current = false;
+        setFsIdle(false);
+      }
+    };
+    fsWakeRef.current = wake;
+    const events = ['pointermove', 'pointerdown', 'touchstart', 'keydown', 'wheel'];
+    for (const n of events) document.addEventListener(n, wake, { passive: true });
+    const tick = () => {
+      const ae = document.activeElement as HTMLElement | null;
+      const typing = !!(ae && typeof ae.closest === 'function' && ae.closest('.fs-chat'));
+      if (!fsCanHideRef.current || typing) {
+        // 暂停/缓冲/卡顿/输入中不累计无操作时间；回到播放态后重新计时
+        fsActiveAtRef.current = Date.now();
+        if (fsIdleRef.current) {
+          fsIdleRef.current = false;
+          setFsIdle(false);
+        }
+        return;
+      }
+      if (!fsIdleRef.current && Date.now() - fsActiveAtRef.current >= FS_CTL_HIDE_MS) {
+        fsIdleRef.current = true;
+        setFsIdle(true);
+      }
+    };
+    const iv = window.setInterval(tick, 250);
+    return () => {
+      window.clearInterval(iv);
+      for (const n of events) document.removeEventListener(n, wake);
+    };
+  }, [isFs]);
+
   const renderExpand = () => {
     if (!exp || !selId) return null;
     const work = exp.work;
@@ -1656,7 +1709,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       <div className={`watch-wrap lay-${layout}`}>
         {/* ---------- 播放器 ---------- */}
         <section className="w-player" aria-label="一起看播放器">
-          <div className={`stage${watch ? '' : ' idle'}${watch && !watch.playing ? ' paused' : ''}`} ref={stageRef}>
+          <div className={`stage${watch ? '' : ' idle'}${watch && !watch.playing ? ' paused' : ''}${isFs && fsIdle ? ' fs-idle' : ''}`} ref={stageRef}>
             <video
               ref={videoRef}
               className="w-video"
@@ -1749,7 +1802,25 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
               </button>
             ) : null}
 
+            {/* 全屏时聊天栏在舞台外不可见：弹幕输入框收进底部控制区（进度条正上方），
+                与控制栏一起在无操作 3.5s 后淡出，点一下画面再出现，不长期遮挡字幕 */}
             <div className="p-ctl">
+              {isFs ? (
+                <form className="fs-chat" autoComplete="off" onSubmit={sendChat}>
+                  <input
+                    type="text"
+                    maxLength={200}
+                    enterKeyHint="send"
+                    placeholder="发个弹幕…（回车发送）"
+                    aria-label="全屏弹幕输入"
+                    value={chatText}
+                    onChange={(e) => setChatText(e.target.value)}
+                    onFocus={() => fsWakeRef.current()}
+                    onBlur={() => fsWakeRef.current()}
+                  />
+                  <button type="submit" aria-label="发送弹幕">发送</button>
+                </form>
+              ) : null}
               <div
                 className={`bar${dragging ? ' drag' : ''}`}
                 ref={barRef}
@@ -1798,20 +1869,6 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
 
             <div className="danmu-layer" ref={danmuLayerRef} aria-hidden="true" />
 
-            {/* 全屏时舞台外的聊天栏不可见：在舞台底部放一个低干扰的紧凑输入框（默认半透明，悬浮/聚焦变清晰） */}
-            {isFs ? (
-              <form className="fs-chat" autoComplete="off" onSubmit={sendChat}>
-                <input
-                  type="text"
-                  maxLength={200}
-                  placeholder="发个弹幕…（回车发送）"
-                  aria-label="全屏弹幕输入"
-                  value={chatText}
-                  onChange={(e) => setChatText(e.target.value)}
-                />
-                <button type="submit" aria-label="发送弹幕">发送</button>
-              </form>
-            ) : null}
           </div>
 
           <div className="pmeta">

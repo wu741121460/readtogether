@@ -1116,17 +1116,13 @@ img { -webkit-user-drag: none; }
 }
 .watch-view .stage:fullscreen { border-radius: 0; aspect-ratio: auto; width: 100vw; height: 100vh; background: #000; box-shadow: none; }
 
-/* 全屏弹幕输入：底部紧凑半透明胶囊，不抢画面；悬浮/聚焦时变清晰 */
+/* 全屏弹幕输入：收在底部控制区里、进度条正上方，与控制栏一起自动淡出；默认半透明不抢画面，悬浮/聚焦变清晰 */
 .watch-view .fs-chat {
-  position: absolute;
-  left: 50%;
-  bottom: 82px;
-  transform: translateX(-50%);
-  z-index: 9;
   display: flex;
   align-items: center;
   gap: 6px;
   width: min(320px, 56vw);
+  margin: 0 auto 6px;
   padding: 4px 5px 4px 14px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -1163,9 +1159,9 @@ img { -webkit-user-drag: none; }
 }
 .watch-view .fs-chat button:hover { background: #fff3e8; }
 .watch-view .w-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; z-index: 1; transition: opacity 0.3s ease; }
-.watch-view .p-scrim { position: absolute; inset: 0; z-index: 2; pointer-events: none; background: linear-gradient(180deg, rgba(6, 6, 8, 0.55) 0%, rgba(6, 6, 8, 0.06) 26%, rgba(6, 6, 8, 0.02) 58%, rgba(6, 6, 8, 0.86) 100%); }
+.watch-view .p-scrim { position: absolute; inset: 0; z-index: 2; pointer-events: none; background: linear-gradient(180deg, rgba(6, 6, 8, 0.55) 0%, rgba(6, 6, 8, 0.06) 26%, rgba(6, 6, 8, 0.02) 58%, rgba(6, 6, 8, 0.86) 100%); transition: opacity 0.25s ease; }
 .watch-view .stage.idle .p-scrim { background: linear-gradient(180deg, rgba(6, 6, 8, 0.35) 0%, rgba(6, 6, 8, 0.1) 40%, rgba(6, 6, 8, 0.8) 100%); }
-.watch-view .p-top { position: absolute; left: 0; right: 0; top: 0; padding: 14px 16px; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; z-index: 4; color: #fff; }
+.watch-view .p-top { position: absolute; left: 0; right: 0; top: 0; padding: 14px 16px; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; z-index: 4; color: #fff; transition: opacity 0.25s ease; }
 .watch-view .p-title { min-width: 0; }
 .watch-view .p-title span { display: block; font-size: 14px; font-weight: 600; text-shadow: 0 1px 10px rgba(0, 0, 0, 0.5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 58vw; }
 .watch-view .p-title small { display: block; margin-top: 2px; font-size: 12px; color: rgba(255, 255, 255, 0.74); text-shadow: 0 1px 8px rgba(0, 0, 0, 0.5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 70vw; }
@@ -1255,8 +1251,17 @@ img { -webkit-user-drag: none; }
 }
 .watch-view .w-unmute:hover { background: rgba(40, 40, 46, 0.92); }
 
-.watch-view .p-ctl { position: absolute; left: 0; right: 0; bottom: 0; z-index: 6; padding: 8px 16px 12px; color: #fff; }
+.watch-view .p-ctl { position: absolute; left: 0; right: 0; bottom: 0; z-index: 6; padding: 8px 16px 12px; color: #fff; transition: opacity 0.25s ease; }
 .watch-view .stage.idle .p-ctl { opacity: 0.45; }
+.watch-view .stage:fullscreen .p-ctl { padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
+/* 全屏播放中无操作：标题栏、上下渐变、进度条、控制栏和弹幕输入框整体淡出，只留干净画面（点一下屏幕恢复） */
+.watch-view .stage.fs-idle { cursor: none; }
+.watch-view .stage.fs-idle .p-top,
+.watch-view .stage.fs-idle .p-scrim,
+.watch-view .stage.fs-idle .p-ctl,
+.watch-view .stage.fs-idle .fs-chat,
+.watch-view .stage.fs-idle .w-unmute { opacity: 0; pointer-events: none; }
+.watch-view .w-unmute { transition: opacity 0.25s ease; }
 .watch-view .bar { position: relative; height: 18px; display: flex; align-items: center; cursor: pointer; touch-action: none; }
 .watch-view .stage.idle .bar { cursor: default; }
 .watch-view .bar .track { position: relative; width: 100%; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.22); overflow: hidden; transition: height 0.15s; }
@@ -1452,7 +1457,7 @@ img { -webkit-user-drag: none; }
   .watch-view .srcs { grid-template-columns: 1fr; max-height: 200px; }
   .watch-view .ex-row { flex-direction: column; gap: 6px; }
   .watch-view .ex-row .lab { width: auto; padding-top: 0; }
-  .watch-view .fs-chat { bottom: 74px; width: min(260px, 68vw); }
+  .watch-view .fs-chat { width: min(248px, 64vw); margin-bottom: 4px; padding: 3px 4px 3px 12px; }
   .watch-view .ctl-lab { display: none; }
   .watch-view .meta-note { display: none; }
 }
@@ -1468,6 +1473,15 @@ img { -webkit-user-drag: none; }
   .watch-view .ctl-row .time { order: 10; }
   .watch-view .ctl-row .syncchip { order: 11; }
   .watch-view .ctl-row .alignbtn { order: 12; }
+}
+/* 手机横屏全屏：压薄底部控制区，给画面和字幕留更多空间（控制栏仍会无操作自动隐藏） */
+@media (orientation: landscape) and (max-height: 500px) {
+  .watch-view .stage:fullscreen .p-top { padding: 8px 14px; }
+  .watch-view .stage:fullscreen .p-ctl { padding: 4px 12px calc(6px + env(safe-area-inset-bottom, 0px)); }
+  .watch-view .stage:fullscreen .bar { height: 20px; }
+  .watch-view .stage:fullscreen .ctl-row { min-height: 28px; margin-top: 0; }
+  .watch-view .stage:fullscreen .iconbtn { width: 28px; height: 28px; border-radius: 8px; }
+  .watch-view .stage:fullscreen .fs-chat { width: min(240px, 50vw); margin-bottom: 3px; padding: 3px 4px 3px 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .watch-view *, .watch-view *::before, .watch-view *::after { animation-duration: 0.001s !important; transition-duration: 0.001s !important; }

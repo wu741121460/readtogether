@@ -1359,6 +1359,8 @@ if (!fs.existsSync(EDGE)) {
     await group('B20', '全屏模式：底部紧凑弹幕输入框可发送（两端可见、不影响播放），退出全屏后移除', async () => {
       const fsOk = await ev(linPage.session, `(async () => { const el = document.querySelector('.stage'); if (document.fullscreenElement !== el) await el.requestFullscreen(); await new Promise((r) => setTimeout(r, 350)); return document.fullscreenElement === el; })()`);
       await waitFor(linPage.session, `!!document.querySelector('.stage .fs-chat')`, { timeout: 4000, label: '全屏弹幕输入框出现' });
+      // 先唤醒一次控制栏，确保后续测量时还没到自动隐藏时间
+      await ev(linPage.session, `document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true }))`);
       const box = await ev(
         linPage.session,
         `(() => { const f = document.querySelector('.fs-chat'); const r = f.getBoundingClientRect(); const stage = document.querySelector('.stage').getBoundingClientRect(); const inp = f.querySelector('input'); const btn = f.querySelector('button'); const cs = getComputedStyle(f); return { w: Math.round(r.width), h: Math.round(r.height), l: Math.round(r.left), r: Math.round(r.right), t: Math.round(r.top), b: Math.round(r.bottom), vw: innerWidth, vh: innerHeight, stageB: Math.round(stage.bottom), opacity: +cs.opacity, placeholder: inp.placeholder, btn: btn.innerText.trim(), within: r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight }; })()`,
@@ -1388,6 +1390,90 @@ if (!fs.existsSync(EDGE)) {
       await ev(linPage.session, `document.exitFullscreen()`);
       await waitFor(linPage.session, `!document.fullscreenElement && !document.querySelector('.fs-chat')`, { timeout: 4000, label: '退出全屏后输入框移除' });
       check('B20', '退出全屏后全屏输入框自动移除（聊天栏输入框仍在）', await ev(linPage.session, `!!document.querySelector('.chat-f input')`), 'ok');
+      await sleep(500);
+    });
+
+    /* ---------- B21 全屏沉浸：控制栏 / 弹幕框自动收起 ---------- */
+    await group('B21', '全屏播放无操作 3.5s 自动收起进度条/控制栏/弹幕框，点一下画面恢复；暂停或输入弹幕时不收起；弹幕框贴着进度条上方', async () => {
+      // 测试片已播放较久时先重置到开头，避免在全屏用例中途自然播完
+      const needRestart = await ev(linPage.session, `(() => { const v = document.querySelector('video.w-video'); return !v || v.ended || !(v.duration > 0) || v.duration - v.currentTime < 25; })()`);
+      if (needRestart) {
+        const curSt = await serverState();
+        await call(linCookie, 'POST', '/api/watch/control', { action: 'seek', position: 0 });
+        if (!curSt?.playing) await call(linCookie, 'POST', '/api/watch/control', { action: 'play', position: 0 });
+        await waitFor(linPage.session, `(() => { const v = document.querySelector('video.w-video'); return !!v && !v.paused && v.ended === false && v.currentTime < 15; })()`, { timeout: 9000, label: 'B21 前把测试片重置到开头（保证有足够播放时长）' });
+        await sleep(300);
+      }
+      const playing = await ev(linPage.session, `(() => { const v = document.querySelector('video.w-video'); return !!v && !v.paused && !v.ended; })()`);
+      check('B21', '进入全屏前视频处于播放中（自动收起只针对播放态）', playing === true, `playing=${playing}`);
+      const fsOk = await ev(linPage.session, `(async () => { const el = document.querySelector('.stage'); if (document.fullscreenElement !== el) await el.requestFullscreen(); await new Promise((r) => setTimeout(r, 350)); return document.fullscreenElement === el; })()`);
+      await waitFor(linPage.session, `!!document.querySelector('.stage .fs-chat')`, { timeout: 4000, label: '全屏弹幕框出现' });
+      const geom = await ev(linPage.session, `(() => { const f = document.querySelector('.fs-chat'); const c = document.querySelector('.p-ctl'); const bar = document.querySelector('.bar'); const fr = f.getBoundingClientRect(); const br = bar.getBoundingClientRect(); const pr = c.getBoundingClientRect(); return { fsOk: document.fullscreenElement === document.querySelector('.stage'), inCtl: c.contains(f), chatBottom: Math.round(fr.bottom), barTop: Math.round(br.top), ctlBottom: Math.round(pr.bottom), vh: innerHeight }; })()`);
+      results.info.fsIdle = { geom };
+      check('B21', '全屏弹幕框收在底部控制区内、紧贴进度条上方（不再悬在画面中下部遮挡字幕）', geom.fsOk === true && geom.inCtl === true && geom.chatBottom <= geom.barTop + 1 && geom.ctlBottom >= geom.vh - 2, JSON.stringify(geom));
+      const tWake = nowMs();
+      await ev(linPage.session, `document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true }))`);
+      await sleep(1500);
+      const mid = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); return { idle: st.classList.contains('fs-idle'), ctl: +getComputedStyle(document.querySelector('.p-ctl')).opacity }; })()`);
+      check('B21', '无操作 1.5s 时控制栏仍显示（不会一进全屏就消失）', mid.idle === false && mid.ctl >= 0.9, JSON.stringify(mid));
+      await waitFor(linPage.session, `document.querySelector('.stage').classList.contains('fs-idle')`, { timeout: 9000, label: '全屏控制栏自动隐藏' });
+      const hideAt = nowMs() - tWake;
+      await sleep(420);
+      const hid = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const c = document.querySelector('.p-ctl'); const f = document.querySelector('.fs-chat'); const t = document.querySelector('.p-top'); const v = document.querySelector('video.w-video'); return { idle: st.classList.contains('fs-idle'), ctl: +getComputedStyle(c).opacity, top: +getComputedStyle(t).opacity, chat: +getComputedStyle(f).opacity, ctlPE: getComputedStyle(c).pointerEvents, chatPE: getComputedStyle(f).pointerEvents, playing: v ? !v.paused : false, stillFs: document.fullscreenElement === st }; })()`);
+      results.info.fsIdle.hidden = { ...hid, hideAt };
+      check('B21', '播放中无操作约 3.5s（3.3~6s）后进度条/控制栏/标题栏/弹幕框整体淡出（opacity≈0 且不可点击），视频继续播放', hideAt >= 3300 && hideAt <= 6000 && hid.idle === true && hid.ctl <= 0.05 && hid.top <= 0.05 && hid.chat <= 0.05 && hid.ctlPE === 'none' && hid.chatPE === 'none' && hid.playing === true && hid.stillFs === true, `hideAt=${hideAt}ms ${JSON.stringify(hid)}`);
+      await shot(linPage.session, 'qa-09-fs-clean.png');
+      await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); (document.querySelector('video.w-video') || st).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); return true; })()`);
+      await sleep(420);
+      const shown = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const c = document.querySelector('.p-ctl'); const f = document.querySelector('.fs-chat'); return { idle: st.classList.contains('fs-idle'), ctl: +getComputedStyle(c).opacity, chat: +getComputedStyle(f).opacity, ctlPE: getComputedStyle(c).pointerEvents, playing: !document.querySelector('video.w-video').paused }; })()`);
+      results.info.fsIdle.shown = shown;
+      check('B21', '点一下画面立即恢复进度条/控制栏/弹幕框（不误触暂停，视频仍在播放）', shown.idle === false && shown.ctl >= 0.9 && shown.chat >= 0.3 && shown.ctlPE !== 'none' && shown.playing === true, JSON.stringify(shown));
+      await shot(linPage.session, 'qa-10-fs-controls.png');
+      await ev(linPage.session, `(() => { document.querySelector('.fs-chat input').focus(); return true; })()`);
+      await sleep(4200);
+      const typing = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const f = document.querySelector('.fs-chat'); return { idle: st.classList.contains('fs-idle'), chat: +getComputedStyle(f).opacity, focused: document.activeElement === f.querySelector('input') }; })()`);
+      check('B21', '光标停在弹幕框里时无操作 4.2s 也不收起输入框（方便打字）', typing.idle === false && typing.focused === true && typing.chat >= 0.9, JSON.stringify(typing));
+      // 暂停后不应继续自动隐藏
+      await ev(linPage.session, `(() => { document.querySelector('.ctl-row .iconbtn').click(); return true; })()`);
+      await waitFor(chenPage.session, `(() => { const v = document.querySelector('video.w-video'); return !!v && v.paused; })()`, { timeout: 6000, label: '对端随暂停停下' });
+      await sleep(4300);
+      const paused = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const c = document.querySelector('.p-ctl'); const chip = (document.querySelector('.syncchip') || {}).innerText || ''; return { idle: st.classList.contains('fs-idle'), ctl: +getComputedStyle(c).opacity, chip: chip.trim() }; })()`);
+      check('B21', '暂停状态不自动收起控制栏（4.3s 后仍显示「已暂停 · 两端同步」）', paused.idle === false && paused.ctl >= 0.9 && /已暂停/.test(paused.chip), JSON.stringify(paused));
+      await ev(linPage.session, `(() => { document.querySelector('.ctl-row .iconbtn').click(); return true; })()`);
+      await waitFor(linPage.session, `(() => { const v = document.querySelector('video.w-video'); return !!v && !v.paused; })()`, { timeout: 6000, label: '恢复播放' });
+      await ev(linPage.session, `document.exitFullscreen()`);
+      await waitFor(linPage.session, `!document.fullscreenElement && !document.querySelector('.fs-chat')`, { timeout: 4000, label: '退出全屏' });
+      const after = await ev(linPage.session, `({ fsIdleCls: document.querySelector('.stage').classList.contains('fs-idle'), chatInput: !!document.querySelector('.chat-f input') })`);
+      check('B21', '退出全屏后不残留自动隐藏状态，普通聊天输入框正常', after.fsIdleCls === false && after.chatInput === true, JSON.stringify(after));
+    });
+
+    /* ---------- B22 手机横屏全屏布局与自动隐藏 ---------- */
+    await group('B22', '手机横屏全屏（844×390）：底栏压薄、弹幕框不悬在画面中；无操作自动隐藏只剩干净画面，轻触恢复', async () => {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 844, height: 390, deviceScaleFactor: 2, mobile: true }, linPage.session);
+      await sleep(400);
+      const fsOk2 = await ev(linPage.session, `(async () => { const el = document.querySelector('.stage'); if (document.fullscreenElement !== el) await el.requestFullscreen(); await new Promise((r) => setTimeout(r, 450)); return document.fullscreenElement === el; })()`);
+      await waitFor(linPage.session, `!!document.querySelector('.stage .fs-chat')`, { timeout: 4000, label: '手机横屏全屏弹幕框' });
+      const tWake2 = nowMs();
+      await ev(linPage.session, `(() => { document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true })); return true; })()`);
+      await sleep(300);
+      const m = await ev(linPage.session, `(() => { const st = document.querySelector('.stage').getBoundingClientRect(); const c = document.querySelector('.p-ctl').getBoundingClientRect(); const f = document.querySelector('.fs-chat').getBoundingClientRect(); const bar = document.querySelector('.bar').getBoundingClientRect(); const t = document.querySelector('.p-top').getBoundingClientRect(); return { vw: innerWidth, vh: innerHeight, stageH: Math.round(st.height), ctlTop: Math.round(c.top), ctlH: Math.round(c.height), chatW: Math.round(f.width), chatH: Math.round(f.height), chatB: Math.round(f.bottom), barT: Math.round(bar.top), topH: Math.round(t.height), chatOpacity: +getComputedStyle(document.querySelector('.fs-chat')).opacity }; })()`);
+      results.info.fsMobile = { fsOk: fsOk2, m };
+      check('B22', '手机横屏全屏：底栏压薄、弹幕框为小号胶囊（宽 ≤ 250、高 ≤ 36）且紧贴进度条上方、在画面内', fsOk2 === true && m.vw === 844 && m.vh === 390 && m.stageH >= 389 && m.chatW <= 250 && m.chatH <= 36 && m.chatB <= m.barT + 1 && m.ctlH <= 115 && m.chatOpacity <= 0.5, JSON.stringify(m));
+      await shot(linPage.session, 'qa-11-mobile-fs-controls.png');
+      await waitFor(linPage.session, `document.querySelector('.stage').classList.contains('fs-idle')`, { timeout: 9000, label: '手机全屏控制栏自动隐藏' });
+      const hideAt2 = nowMs() - tWake2;
+      await sleep(420);
+      const mh = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const c = document.querySelector('.p-ctl'); const t = document.querySelector('.p-top'); return { idle: st.classList.contains('fs-idle'), ctl: +getComputedStyle(c).opacity, top: +getComputedStyle(t).opacity, playing: !document.querySelector('video.w-video').paused }; })()`);
+      results.info.fsMobile.hidden = { ...mh, hideAt: hideAt2 };
+      check('B22', '手机横屏全屏无操作约 3.5s 后进度条/控制栏/标题/弹幕框整体隐藏，仅剩画面与飞过弹幕，视频继续播放', hideAt2 >= 3300 && hideAt2 <= 6000 && mh.idle === true && mh.ctl <= 0.05 && mh.top <= 0.05 && mh.playing === true, `hideAt=${hideAt2}ms ${JSON.stringify(mh)}`);
+      await shot(linPage.session, 'qa-12-mobile-fs-clean.png');
+      await ev(linPage.session, `(() => { document.querySelector('video.w-video').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch' })); return true; })()`);
+      await sleep(420);
+      const mr = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const c = document.querySelector('.p-ctl'); return { idle: st.classList.contains('fs-idle'), ctl: +getComputedStyle(c).opacity, playing: !document.querySelector('video.w-video').paused }; })()`);
+      check('B22', '手机横屏轻触画面恢复控制栏与弹幕框，且不会暂停播放', mr.idle === false && mr.ctl >= 0.9 && mr.playing === true, JSON.stringify(mr));
+      await ev(linPage.session, `document.exitFullscreen()`);
+      await waitFor(linPage.session, `!document.fullscreenElement && !document.querySelector('.fs-chat')`, { timeout: 4000, label: '退出手机全屏' });
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false }, linPage.session);
       await sleep(500);
     });
 
