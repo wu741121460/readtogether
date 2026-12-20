@@ -26,8 +26,13 @@ readtogether/
 │  ├─ sampleBooks.mjs      生成公版古诗文样书（EPUB/TXT/PDF）
 │  ├─ seed.mjs             通过真实 API 写入演示账号、书房、样书
 │  ├─ e2e.mjs              无头 Edge 端到端验证 + 手机视口截图
-│  └─ e2e-watch.mjs        一起看视频双账号端到端验证（同步播放 / 换线 / 切集 / 聊天弹幕 / 搜索 / 窄屏）
-└─ screenshots/            e2e 输出效果图与 e2e-results.json / watch-e2e-results.json
+│  ├─ e2e-watch.mjs        一起看视频双账号端到端验证（真实源站冒烟：同步播放 / 换线 / 切集 / 聊天弹幕 / 搜索 / 窄屏）
+│  ├─ watch-qa.mjs         一起看视频自动化 QA 回归（本地源站替身 + 接口/状态机 + 双端无头浏览器）
+│  ├─ qa-mock-kanju.mjs    QA 用本地源站替身（/v1/* 协议与可 Range 的 /media/* 视频，支持慢解析 / 失效线路注入）
+│  └─ fixtures/qa-sample.mp4  QA 样例视频（52s，可 Range 播放）
+├─ docs/
+│  └─ watch-qa-report.md   一起看视频测试报告（用例、缺陷清单、修复前后指标）
+└─ screenshots/            e2e 输出效果图与 e2e-results.json / watch-e2e-results.json / watch-qa-results.json / qa/
 ```
 
 ## 本地运行
@@ -80,6 +85,19 @@ node scripts/e2e-watch.mjs
 
 无头 Edge 两个独立会话（林小溪 / 陈默）走完：娱乐天地（无标题区、底部「西窗烛」、入口卡片）→ 进入观看页（待机黑屏、片库、真实封面、布局）→ 双人在线 → 展开选集 / 选源 → 起播并同步（两端 `<video>` 实际播放、偏差 ≤ 2s）→ 暂停 / 继续 → 拖动进度条同步 → 切 m3u8 备用线（hls.js）再切回官方线 → 下一集 → 聊天与弹幕 → 布局切换（直播式侧栏 / 视频下方）→ 搜索「繁花」→ 陈默返回再进入自动播放当前集 → 430px 窄屏无溢出 → 返回书房。结果写入 `screenshots/watch-e2e-results.json`，截图 `29-`～`38-`。注意源站第三方线路会轮换且个别线路本身失效，脚本会自动跳过已知失效线路。
 
+### 一起看视频 · 自动化 QA 回归（本地可重复）
+
+```bash
+node scripts/watch-qa.mjs      # 需先 npm run build；约 60~90s
+```
+
+脚本自带隔离环境：临时 SQLite（不影响 `data/`）、本地源站替身（`KANJU_ORIGIN` 指向 `scripts/qa-mock-kanju.mjs`，可注入慢解析与失效地址）、独立端口服务端、两个独立 BrowserContext 的无头 Edge。共 **25 组 / 133 项断言**：
+
+- **A 组（接口 / 状态机，77 项）**：权限与参数校验、慢解析起播不吞片头、seek 钳制、换线保留进度与回退、切集幂等、房间锁并发一致性、聊天限频/截断/隔离、失效线路强制重解析。
+- **B 组（双端浏览器，56 项）**：待机与起播、暂停/继续、拖动、换线、下一集、0.6s 级偏差变速追赶、3s 级偏差硬对齐与提示、断线重连补状态/补聊天、乱序响应防护、客户端时钟快 45s、失效片源自动重试、键盘与 ARIA、移动端 390/360px 无溢出、聊天 XSS、播完与重播、返回书房与全程无异常/无非预期网络失败。
+
+结果写入 `screenshots/watch-qa-results.json`（含实测指标），截图在 `screenshots/qa/`。完整用例、缺陷清单与修复前后对比见 [`docs/watch-qa-report.md`](docs/watch-qa-report.md)。可选环境变量：`EDGE_PATH`、`QA_DEBUG_PORT`、`QA_MEDIA_DIR`、`QA_MEDIA_FILE`。
+
 ## 关键设计
 
 ### 同步定位：字符级 CFI，而不是页码
@@ -119,11 +137,12 @@ node scripts/e2e-watch.mjs
 
 入口在「娱乐天地 → 一起看视频」（`#/watch`）。外层书房 UI 不动，进入后是独立的观看层：黑色播放框（空闲待机 / 有人放片就播，含进度条、在线头像、同步胶囊与「一键对齐」、静音、全屏、下一集）+ 片库（电视剧 / 电影 / 综艺 / 动漫，实时来自 kanju42.com，带同源搜索）+ 播放框下方的 B 站直播式聊天框（彩色昵称、无气泡行内、进房/开播/切集/换线系统提示、弹幕横飘；可切「直播式侧栏」与播放器并排）。
 
-- **服务端是唯一真实来源**：`watch_state`（每个书房一行）保存 `{workId,title,kind,year,poster,remarks,episodeCount,episode,episodeTitle,episodeToken,lineKey,lineLabel,lineKind,url,urlExpiresAt,position,playing,updatedAt,rev,updatedBy}`；每次操作 `rev+1`、更新 `position/updatedAt` 后向 `room:{roomId}` 广播 `watch:state {state, serverNow}`。客户端按 `expected = position + (playing ? (serverNow - updatedAt)/1000 : 0)` 算当前应处位置（用服务器时钟偏移校正）：偏差 >1.5s 显示告警与「一键对齐」，600ms 巡检连续两次 >2.2s 自动 seek 回正；程序化 seek/pause 用 `applyingUntil` 抑制上报防回环。预期进度会被片长钳制，避免长时间挂起的“播放中”状态算出离谱偏差。`ensureFresh` 在带签名的地址过期前 90s 重新解析同一线路。
-- **控制接口**：`POST /api/watch/control {action}`：`start {workId,episode,lineKey}`（起播，进度归零）、`episode {episode}`（切集，优先沿用当前线路，失败回退默认线）、`line {lineKey}`（换线路，保留进度）、`play|pause|seek {position}`。查询类：`GET /api/watch/state|catalog|search|detail|lines|img|messages`。全部要求已加入书房。
-- **片源适配（server/kanju.js）**：kanju42.com 的 `/v1/*` 接口需 HMAC-SHA256 签名（`METHOD\npath+query\ntimestamp\nnonce`，密钥来自其前端 bundle）。`getCatalog / searchCatalog / getEpisodes` 带 TTL 内存缓存（目录 30 分钟、搜索 3 分钟、选集 25 分钟、线路 10 分钟，已解析地址按 `x-expires` 缓存）；`resolvePlay` 把官方线路 ticket 换成带时效签名的 CDN 地址（mp4），第三方备用线路直接返回 m3u8 直链；`/api/watch/img` 是封面代理（https + 域名白名单 + 12 小时缓存）。源站每次返回的第三方线路会轮换、个别线路本身已失效：`resolvePlay` 找不到所选线路时回退到默认线路，前端按服务端返回的线路名提示。
-- **播放与兼容**：官方线是 mp4（`<video>` 直连）；第三方备用线是 m3u8，统一走 `hls.js`（Edge/Chromium 声称支持原生 HLS 但实际不可靠）。`web/index.html` 的 `<meta name="referrer" content="no-referrer">` 是必须的——官方 CDN 会 403 带 Referer 的请求（`referrerpolicy` 属性对媒体请求无效）。浏览器拦截有声自动播放时自动静音起播并显示「点此开启声音」。加载失败时每条「作品|集|线路」只让服务端重解析一次，再失败显示错误层与重试/换线路。切集需服务端重新解析线路、慢时可达十几秒，按钮转圈并提示「正在切到…」防止重复点击。
-- **聊天**：`watch_messages` 每书房保留最近 200 条；Socket `watch:hello`（回执后本端插入进房提示并广播 `watch:notice`）、`watch:chat`（250ms 限频）→ 广播 `watch:chat`。路由用 hash `#/watch`，从书房进入后点「书房」返回 `#/`。
+- **服务端是唯一真实来源**：`watch_state`（每个书房一行）保存 `{workId,title,kind,year,poster,remarks,episodeCount,episode,episodeTitle,episodeToken,lineKey,lineLabel,lineKind,url,urlExpiresAt,position,playing,updatedAt,rev,updatedBy}`；每次操作 `rev+1`、更新 `position/updatedAt` 后向 `room:{roomId}` 广播 `watch:state {state, serverNow}`。`updatedAt` 取「状态真正生效」的时刻（起播/换线/切集先完成源站解析再在房间锁内取时间），不会把解析耗时算进播放进度。
+- **同步策略（客户端）**：按 `expected = position + (playing ? (serverNow - updatedAt)/1000 : 0)` 并结合时钟偏移 `offsetRef = serverNow - Date.now()` 推算当前应处位置（预期进度按片长钳制）。500ms 巡检：偏差 ≤ 0.18s 视为对齐；0.18~0.85s 用 1±12% 变速追赶（回差：追到 ≤ 0.08s 才恢复 1.0 倍速）；> 0.85s 连续两次命中直接 seek 对齐并给出节流轻提示（4s 一次）。页面从后台切回前台立即巡检并 60ms 后复核一次。状态胶囊在偏差 > 0.7s 时显示告警与「一键对齐」。所有状态更新按 `rev` 去重：乱序到达的旧状态连同其旧 `serverNow` 一并丢弃，不污染时钟偏移。程序化 seek/pause 用 `applyingUntil` 抑制上报防回环。
+- **控制接口**：`POST /api/watch/control {action}`：`start {workId,episode,lineKey}`（起播，进度归零）、`episode {episode,lineKey?}`（切集，可指定线路；同集同线路播放中幂等返回；不存在的集 404）、`line {lineKey,position?,retry?}`（换线路，按实时进度接续并接受 ≤5s 的客户端位置；`retry:true` 强制回源重解析）、`play|pause|seek {position?}`（合法有限数字才采用，否则用实时进度）。未知 action 400、无观看状态 409。同一房间的状态变更通过进程内房间锁串行提交：源站解析在锁外完成，提交时在锁内重读最新状态、校验作品/集未变后合并写入，避免两端同时操作丢失更新。查询类：`GET /api/watch/state|catalog|search|detail|lines|img|messages`。全部要求已加入书房。
+- **片源适配（server/kanju.js）**：kanju42.com 的 `/v1/*` 接口需 HMAC-SHA256 签名（`METHOD\npath+query\ntimestamp\nnonce`，密钥来自其前端 bundle）。`getCatalog / searchCatalog / getEpisodes` 带 TTL 内存缓存（目录 30 分钟、搜索 3 分钟、选集 25 分钟、线路 10 分钟，已解析地址按 `x-expires` 缓存）；`resolvePlay` 把官方线路 ticket 换成带时效签名的 CDN 地址（mp4），第三方备用线路直接返回 m3u8 直链；`resolvePlay/getLines` 支持 `{force:true}` 绕过缓存回源并回填；`/api/watch/img` 是封面代理（https + 域名白名单 + 12 小时缓存）。源站每次返回的第三方线路会轮换、个别线路本身已失效：`resolvePlay` 找不到所选线路时回退到默认线路，前端按服务端返回的线路名提示。测试时可用环境变量 `KANJU_ORIGIN` / `KANJU_SIGN_KEY` 指向本地替身。
+- **播放与兼容**：官方线是 mp4（`<video>` 直连）；第三方备用线是 m3u8，统一走 `hls.js`（Edge/Chromium 声称支持原生 HLS 但实际不可靠）。`web/index.html` 的 `<meta name="referrer" content="no-referrer">` 是必须的——官方 CDN 会 403 带 Referer 的请求（`referrerpolicy` 属性对媒体请求无效）。浏览器拦截有声自动播放时自动静音起播并显示「点此开启声音」。片源加载失败（如地址过期返回 404）时，每条「作品|集|线路」会自动调用 `line {retry:true}` 让服务端强制重解析一次并接着当前进度播放，恢复成功后可再次自动重试；仍失败才显示错误层与手动重试/换线路。进度条支持键盘操作与 `role=slider` 可访问性属性（←/→ 或 ↑/↓ ±5s，Home/End 跳转），图标按钮均带 `aria-label`。≤560px 窄屏下控制栏分两行（第二行为时间与同步胶囊），保证按钮完整落在播放器内。手动暂停、继续、重播（播完后再点播放从 0 起播）均以两端同步为准，播完两端统一显示「已播完 · 两端同步」。切集需服务端重新解析线路、慢时可达十几秒，按钮转圈并提示「正在切到…」防止重复点击。
+- **聊天与重连**：`watch_messages` 每书房保留最近 200 条；Socket `watch:hello`（回执后重新拉取历史消息、本端插入进房提示并广播 `watch:notice`）、`watch:chat`（250ms 限频、200 字截断）→ 广播 `watch:chat`。Socket 断线重连（非首次连接）后会自动重新 `watch:hello`，并重新拉取当前观看状态与历史消息，补齐离线期间对方的暂停/切集与发言。路由用 hash `#/watch`，从书房进入后点「书房」返回 `#/`。
 - **限制**：片源来自第三方聚合站 kanju42.com，仅供自用学习；第三方 m3u8 线路的稳定性不由本站保证；观看页依赖浏览器允许跨域直连源站 CDN（源站已返回 `Access-Control-Allow-Origin: *`）。
 
 ### 数据模型（server/db.js）

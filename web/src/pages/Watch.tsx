@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import Hls from 'hls.js';
 import { api } from '../api';
 import { getSocket } from '../socket';
@@ -104,6 +104,16 @@ const KIND_LABEL: Record<string, string> = {
 
 const unitOf = (kind: string) => (kind === 'movie' ? '部' : '集');
 const orSans = '···';
+
+// 同步参数（带回差，避免在阈值边缘来回抖动）：
+// - 偏差 ≤ DRIFT_SOFT_ON 视为已对齐，不做处理；
+// - 偏差进入 SOFT_ON~HARD 用最多 ±12% 的轻微变速追赶（浏览器默认保持音高），一直追到 ≤ DRIFT_SOFT_OFF 才恢复 1.0 倍速；
+// - 偏差 > DRIFT_HARD 连续命中两次直接跳转对齐；避免原先 0.6~2.2s 区间「不纠正也不提示」的同步空档。
+const DRIFT_SOFT_ON = 0.18;
+const DRIFT_SOFT_OFF = 0.08;
+const DRIFT_HARD = 0.85;
+const DRIFT_STRIKES = 2;
+const RATE_MAX = 0.12;
 
 /* ------------------------------ 小工具 ------------------------------ */
 
@@ -220,6 +230,9 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const refreshFnRef = useRef<(s: WatchState, failMsg: string) => void>(() => {});
   const applyingUntilRef = useRef(0);
   const driftStrikesRef = useRef(0);
+  const softSyncRef = useRef(false); // 是否正处于「变速追赶」状态（用于回差：追到 SOFT_OFF 以内才恢复 1.0 倍速）
+  const revRef = useRef(-1); // 已应用的最大服务端状态版本号；用于丢弃乱序到达的旧响应/旧广播
+  const lastAutoToastRef = useRef(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -261,6 +274,27 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     }
   }, []);
 
+  /** 轻微变速追赶（播放速率限制在 1±RATE_MAX；HTMLMediaElement 默认保持音高） */
+  const setPlaybackRate = useCallback((rate: number) => {
+    const v = videoRef.current;
+    if (!v) return;
+    const r = Math.max(1 - RATE_MAX, Math.min(1 + RATE_MAX, Math.round(rate * 1000) / 1000));
+    if (Math.abs((v.playbackRate || 1) - r) > 0.004) {
+      try {
+        v.playbackRate = r;
+      } catch {}
+    }
+  }, []);
+  const resetPlaybackRate = useCallback(() => {
+    softSyncRef.current = false;
+    const v = videoRef.current;
+    if (v && v.playbackRate !== 1) {
+      try {
+        v.playbackRate = 1;
+      } catch {}
+    }
+  }, []);
+
   const markReady = useCallback(
     (key: string) => {
       if (!key || mediaKeyRef.current !== key) return;
@@ -270,8 +304,9 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       const exp = expectedOf(cur);
       const already = readyKeyRef.current === key;
       readyKeyRef.current = key;
+      resetPlaybackRate();
       // 首次就绪（或首次就绪时还不可 seek，例如 hls.js 要等首个分片缓冲完成）时对齐一次；
-      // 之后不再在事件里反复对齐，偏差交给 600ms 巡检处理，避免与拖动 / 缓冲互相拉扯
+      // 之后不再在事件里反复对齐，偏差交给 500ms 巡检（变速追赶 / 硬对齐）处理，避免与拖动 / 缓冲互相拉扯
       const seekable = v.readyState >= 1;
       if (!already || (seekable && alignedKeyRef.current !== key)) {
         if (seekable) alignedKeyRef.current = key;
@@ -293,7 +328,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       if (cur.playing) tryPlay();
       else v.pause();
     },
-    [expectedOf, tryPlay],
+    [expectedOf, resetPlaybackRate, tryPlay],
   );
 
   /** 源站线路失败时：每条「作品|集|线路」只让服务端重解析一次；再失败就明确报错 */
@@ -329,6 +364,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       setEnded(false);
       setMediaLoading(true);
       setBuffering(false);
+      resetPlaybackRate();
       durRef.current = 0;
       setDur(0);
       setTcur(0);
@@ -372,7 +408,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       v.src = s.url;
       v.load();
     },
-    [destroyHls, expectedOf, markReady, refreshOrFail],
+    [destroyHls, expectedOf, markReady, refreshOrFail, resetPlaybackRate],
   );
 
   const applyStateToVideo = useCallback(
@@ -383,32 +419,49 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       const exp = expectedOf(s);
       applyingUntilRef.current = Date.now() + 1200;
       driftStrikesRef.current = 0;
+      resetPlaybackRate();
       if (s.playing) {
-        if (Math.abs(v.currentTime - exp) > 0.6) {
+        if (Math.abs(v.currentTime - exp) > 0.35) {
           try {
             v.currentTime = exp;
           } catch {}
         }
         if (v.paused) tryPlay();
       } else {
+        setBuffering(false);
         if (!v.paused) v.pause();
-        if (Math.abs(v.currentTime - s.position) > 0.4) {
+        const target = Math.max(0, s.position);
+        if (Math.abs(v.currentTime - target) > 0.25) {
           try {
-            v.currentTime = s.position;
+            v.currentTime = target;
           } catch {}
         }
+        // 被对方拖回中间位置后，本地不应再停留在「已播完」状态
+        if (Number.isFinite(v.duration) && v.duration > 0 && target < v.duration - 0.5) setEnded(false);
       }
       if (Number.isFinite(v.duration) && v.duration > 0) {
         durRef.current = v.duration;
         setDur(v.duration);
       }
     },
-    [expectedOf, tryPlay],
+    [expectedOf, resetPlaybackRate, tryPlay],
   );
 
   const applyServer = useCallback(
     (state: WatchState | null, serverNow?: number) => {
-      if (typeof serverNow === 'number' && Number.isFinite(serverNow)) offsetRef.current = serverNow - Date.now();
+      const hasSrvNow = typeof serverNow === 'number' && Number.isFinite(serverNow);
+      if (state) {
+        const rev = Number(state.rev);
+        // 乱序到达的旧状态（例如先发的控制请求 HTTP 响应比后一次广播更晚到达）直接丢弃，避免进度被旧状态拉回去
+        if (revRef.current >= 0 && Number.isFinite(rev) && rev < revRef.current) return;
+        // 时钟基准必须跟着「被采纳的状态」一起更新：旧响应附带的 serverNow 也是旧的，
+        // 若先更新 offsetRef 再丢弃状态，会让 offset 被拉后一个往返时长，之后所有进度推算都整体偏移
+        if (hasSrvNow) offsetRef.current = serverNow - Date.now();
+        if (Number.isFinite(rev)) revRef.current = rev;
+      } else {
+        if (revRef.current >= 0) return; // 已经有了观看状态，迟到的空状态不再回退成待机
+        if (hasSrvNow) offsetRef.current = serverNow - Date.now();
+      }
       watchRef.current = state;
       setWatch(state);
       const key = mediaKeyOf(state);
@@ -483,11 +536,15 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     };
   }, [destroyHls]);
 
-  // 同步巡检：偏差过大自动对齐；远端在播而本地停住时补播
+  // 同步巡检（每 500ms）：
+  // - 偏差 ≤ 0.18s：视为已对齐；
+  // - 偏差 0.18~0.85s：最多 ±12% 的轻微变速追赶（不跳画面、保持音高），追到 ≤ 0.08s 才恢复 1.0 倍速；
+  // - 偏差 > 0.85s 连续两次命中：直接 seek 对齐（同时给出轻提示）；
+  // - 远端在播而本地意外停住：补播。页面从后台回到前台时立即巡检一次。
   const hasWatch = !!watch;
   useEffect(() => {
     if (!hasWatch) return;
-    const timer = window.setInterval(() => {
+    const tick = () => {
       const v = videoRef.current;
       const s = watchRef.current;
       if (!v || !s || mediaKeyRef.current === '' || readyKeyRef.current !== mediaKeyRef.current) return;
@@ -503,27 +560,61 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
           } catch {}
         }
       }
-      if (s.playing && !v.paused) {
-        if (Math.abs(d) > 2.2) {
-          driftStrikesRef.current += 1;
-          if (driftStrikesRef.current >= 2) {
+      if (s.playing) {
+        if (!v.paused && !v.ended) {
+          const ad = Math.abs(d);
+          if (ad > DRIFT_HARD) {
+            driftStrikesRef.current += 1;
+            if (driftStrikesRef.current >= DRIFT_STRIKES) {
+              driftStrikesRef.current = 0;
+              applyingUntilRef.current = Date.now() + 900;
+              resetPlaybackRate();
+              try {
+                v.currentTime = exp;
+              } catch {}
+              const now = Date.now();
+              if (now - lastAutoToastRef.current > 4000) {
+                lastAutoToastRef.current = now;
+                toast('进度偏差已自动对齐');
+              }
+            } else {
+              resetPlaybackRate();
+            }
+          } else if (ad > DRIFT_SOFT_ON || (softSyncRef.current && ad > DRIFT_SOFT_OFF)) {
             driftStrikesRef.current = 0;
-            applyingUntilRef.current = Date.now() + 900;
-            try {
-              v.currentTime = exp;
-            } catch {}
-            toast('进度偏差已自动对齐');
+            softSyncRef.current = true;
+            const adjust = Math.max(-RATE_MAX, Math.min(RATE_MAX, -d * 0.3));
+            setPlaybackRate(1 + adjust);
+          } else {
+            driftStrikesRef.current = 0;
+            resetPlaybackRate();
           }
-        } else {
-          driftStrikesRef.current = 0;
         }
+        if (v.paused && !v.ended && Date.now() > applyingUntilRef.current + 300) {
+          tryPlay();
+        }
+        if (v.ended) setBuffering(false);
+      } else {
+        driftStrikesRef.current = 0;
+        resetPlaybackRate();
       }
-      if (s.playing && v.paused && !v.ended && Date.now() > applyingUntilRef.current + 300) {
-        tryPlay();
-      }
-    }, 600);
-    return () => window.clearInterval(timer);
-  }, [hasWatch, expectedOf, toast, tryPlay]);
+    };
+    const timer = window.setInterval(tick, 500);
+    let visTimer = 0;
+    const onVis = () => {
+      if (document.visibilityState !== 'visible') return;
+      // 从后台切回：立刻巡检一次，并在 60ms 后再巡检一次（大偏差需连续两次命中才硬对齐，切回即可完成）
+      tick();
+      window.clearTimeout(visTimer);
+      visTimer = window.setTimeout(tick, 60);
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(timer);
+      window.clearTimeout(visTimer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [hasWatch, expectedOf, resetPlaybackRate, setPlaybackRate, toast, tryPlay]);
 
   /* ------------------------------ 视频事件 ------------------------------ */
 
@@ -545,7 +636,15 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     setBuffering(false);
     setEnded(false);
   };
+  const onVideoSeeked = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    // 从结尾被拖回中间（对方拖动 / 重播）时清掉本地的 ended 状态
+    if (Number.isFinite(v.duration) && v.duration > 0 && v.currentTime < v.duration - 0.5) setEnded(false);
+  };
   const onVideoPause = () => {
+    setBuffering(false);
+    resetPlaybackRate();
     if (Date.now() < applyingUntilRef.current) return;
     const v = videoRef.current;
     const s = watchRef.current;
@@ -558,6 +657,8 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   };
   const onVideoEnded = () => {
     setEnded(true);
+    setBuffering(false);
+    resetPlaybackRate();
     const v = videoRef.current;
     const s = watchRef.current;
     if (!v || !s || !s.playing) return;
@@ -569,16 +670,24 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     if (!s) return;
     mediaKeyRef.current = '';
     readyKeyRef.current = '';
+    alignedKeyRef.current = '';
     destroyHls();
+    resetPlaybackRate();
     setMediaError('');
     setMediaLoading(true);
     try {
-      await control({ action: 'line', lineKey: s.lineKey });
+      const v = videoRef.current;
+      const expPos = expectedOf(s);
+      const curPos = v && Number.isFinite(v.currentTime) ? v.currentTime : expPos;
+      // 媒体还没就绪时 currentTime 可能是 0：只有与实时进度接近时才上送，避免把两端一起拉回开头
+      const pos = Math.abs(curPos - expPos) <= 5 ? curPos : expPos;
+      // retry=true：让服务端绕过缓存重新向源站解析（同一 URL 失效时也能拿到新地址）
+      await control({ action: 'line', lineKey: s.lineKey, position: pos, retry: true });
     } catch (err) {
       setMediaLoading(false);
       setMediaError(errText(err, '片源加载失败，请换一条线路'));
     }
-  }, [control, destroyHls]);
+  }, [control, destroyHls, expectedOf, resetPlaybackRate]);
   refreshFnRef.current = () => {
     retrySameLine();
   };
@@ -599,7 +708,12 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const onVideoWaiting = () => {
     if (readyKeyRef.current === mediaKeyRef.current && watchRef.current?.playing) setBuffering(true);
   };
-  const onVideoPlaying = () => setBuffering(false);
+  const onVideoPlaying = () => {
+    setBuffering(false);
+    // 本次媒体已真正播起来：清掉「本集本线路已用掉自动重试」的标记，之后若地址再次失效仍可自动重试一次
+    const s = watchRef.current;
+    if (s) retriedRef.current.delete(stableKeyOf(s));
+  };
   const onVideoCanPlay = () => {
     setBuffering(false);
     if (mediaKeyRef.current) markReady(mediaKeyRef.current);
@@ -628,20 +742,23 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     if (s.playing) {
       const pos = ready ? v.currentTime : expectedOf(s);
       applyingUntilRef.current = Date.now() + 1200;
+      resetPlaybackRate();
       v.pause();
       control({ action: 'pause', position: pos }).catch((err) => toast(errText(err, '操作失败')));
     } else {
-      const pos = ready ? v.currentTime : s.position;
+      // 继续播放始终以服务器记录的暂停点为起点，避免本地残留偏差被带进新一轮播放
+      const pos = s.position;
       applyingUntilRef.current = Date.now() + 1200;
-      if (ready && Math.abs(v.currentTime - s.position) > 0.6) {
+      resetPlaybackRate();
+      if (ready && Math.abs(v.currentTime - pos) > 0.2) {
         try {
-          v.currentTime = s.position;
+          v.currentTime = pos;
         } catch {}
       }
       tryPlay();
       control({ action: 'play', position: pos }).catch((err) => toast(errText(err, '操作失败')));
     }
-  }, [control, dur, ended, expectedOf, toast, tryPlay]);
+  }, [control, dur, ended, expectedOf, resetPlaybackRate, toast, tryPlay]);
 
   const seekTo = useCallback(
     (t: number) => {
@@ -653,6 +770,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       setEnded(false);
       driftStrikesRef.current = 0;
       applyingUntilRef.current = Date.now() + 1200;
+      resetPlaybackRate();
       if (readyKeyRef.current === mediaKeyRef.current) {
         try {
           v.currentTime = target;
@@ -661,7 +779,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       setTcur(target);
       control({ action: 'seek', position: target }).catch((err) => toast(errText(err, '操作失败')));
     },
-    [control, dur, toast],
+    [control, dur, resetPlaybackRate, toast],
   );
 
   const toggleMute = useCallback(() => {
@@ -724,6 +842,29 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     setDragT(null);
     setDragging(false);
     seekTo(t);
+  };
+  // 键盘可访问性：进度条可聚焦，←/→（或 ↑/↓）每次 ±5s，Home/End 跳到开头/结尾（两端同步）
+  const onBarKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!watch || !dur) return;
+    if (e.key === 'Home') {
+      e.preventDefault();
+      seekTo(0);
+      return;
+    }
+    if (e.key === 'End') {
+      e.preventDefault();
+      seekTo(Math.max(0, dur - 0.2));
+      return;
+    }
+    let delta = 0;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') delta = 5;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') delta = -5;
+    else return;
+    e.preventDefault();
+    const v = videoRef.current;
+    // 以播放器当前实际进度为基准（比受 timeupdate 节流影响的 tCur 更准）；媒体未就绪时退回 tCur
+    const base = dragTRef.current !== null ? dragTRef.current : v && mediaKeyRef.current && readyKeyRef.current === mediaKeyRef.current && Number.isFinite(v.currentTime) ? v.currentTime : tCur;
+    seekTo(base + delta);
   };
 
   /* ------------------------------ 当前作品的选集（用于「下一集」） ------------------------------ */
@@ -986,21 +1127,33 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     try {
       if (same) {
         if (cur && cur.playing) return;
+        if (ended || (dur > 0 && cur && cur.position >= dur - 0.5)) {
+          // 停在结尾（已播完）：从 0 重播
+          await control({ action: 'seek', position: 0 });
+          await control({ action: 'play', position: 0 });
+          toast('重新播放 · 两端同步');
+          return;
+        }
         await control({ action: 'play', position: cur ? cur.position : 0 });
         toast('继续播放 · 两端同步');
         return;
       }
       const epLabel = epLabelOf(exp.work, exp.episode);
       if (cur && cur.workId === selId && cur.episode === exp.episode) {
-        // 同一集只换线路：保留当前进度，不从头开始
-        const st = await control({ action: 'line', lineKey: exp.lineKey });
+        // 同一集只换线路：保留当前进度，不从头开始（上报本端当前播放点，服务端校验合理性后采用）
+        const v = videoRef.current;
+        const expPos = expectedOf(cur);
+        const curPos = v && Number.isFinite(v.currentTime) ? v.currentTime : expPos;
+        const pos = Math.abs(curPos - expPos) <= 5 ? curPos : expPos;
+        const st = await control({ action: 'line', lineKey: exp.lineKey, position: pos });
         const lineName = st?.lineLabel || exp.lines.find((l) => l.key === exp.lineKey)?.label || '新线路';
         // 源站的备用线路列表会轮换：所选线路若已不在列表里，服务端会回退到默认线路，按实际结果提示
         toast(st && st.lineKey !== exp.lineKey ? `所选线路已失效，自动换到 ${lineName} · 两端同步` : `已换到 ${lineName} · 两端同步`);
         return;
       }
       if (cur && cur.workId === selId) {
-        await control({ action: 'episode', episode: exp.episode });
+        // 带上展开栏里选好的线路，避免「按钮写着新线路、实际沿用旧线路」
+        await control({ action: 'episode', episode: exp.episode, lineKey: exp.lineKey });
         toast(`已切到 ${epLabel} · 两端同步起播`);
         return;
       }
@@ -1073,7 +1226,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
         }));
         setChat((prev) => {
           const have = new Set(prev.map((m) => m.id));
-          return [...hist.filter((m) => !have.has(m.id)), ...prev];
+          return [...hist.filter((m) => !have.has(m.id)), ...prev].sort((a, b) => a.at - b.at);
         });
       })
       .catch(() => {});
@@ -1104,20 +1257,63 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       if (!Array.isArray(p?.onlineUserIds)) return;
       setRoom((prev) => (prev ? { ...prev, onlineUserIds: p.onlineUserIds as string[] } : prev));
     };
+    const mergeMessages = (list: WatchMessage[]) => {
+      if (!Array.isArray(list) || !list.length) return;
+      setChat((prev) => {
+        const have = new Set(prev.map((m) => m.id));
+        const add: ChatLine[] = list
+          .filter((m) => m?.id && !have.has(m.id))
+          .map((m) => ({ id: m.id, kind: 'chat' as const, userId: m.userId, displayName: m.displayName, text: m.text, at: m.at }));
+        if (!add.length) return prev;
+        return [...prev, ...add].sort((a, b) => a.at - b.at);
+      });
+    };
+    const syncState = () => {
+      api<{ state: WatchState | null; serverNow: number }>('/api/watch/state')
+        .then((r) => {
+          if (r) applyServer(r.state, r.serverNow);
+        })
+        .catch(() => {});
+    };
+    const refetchChat = () => {
+      api<{ messages: WatchMessage[] }>('/api/watch/messages')
+        .then((r) => mergeMessages(r.messages || []))
+        .catch(() => {});
+    };
+    // 断线重连（切网/锁屏/弱网）：Socket.IO 自动重连并会由服务端重新加入书房房间，
+    // 这里补发 hello 并主动拉一次最新观看状态与错过的聊天记录，避免重连后停在旧进度、漏消息。
+    let wasConnected = sock.connected;
+    const onConnect = () => {
+      if (wasConnected) {
+        sock.emit('watch:hello', {}, (res: { ok?: boolean }) => {
+          if (res?.ok) {
+            syncState();
+            refetchChat();
+          }
+        });
+      }
+      wasConnected = true;
+    };
+    sock.on('connect', onConnect);
     sock.on('watch:state', onState);
     sock.on('watch:chat', onChat);
     sock.on('watch:notice', onNotice);
     sock.on('room:presence', onPresence);
     sock.emit('watch:hello', {}, (res: { ok?: boolean }) => {
-      if (res?.ok && !helloDoneRef.current) {
-        helloDoneRef.current = true;
-        setChat((prev) => [
-          ...prev,
-          { id: `self-enter-${Date.now()}`, kind: 'enter', text: `${userRef.current.displayName} 进入了一起看视频`, at: Date.now() },
-        ]);
+      if (res?.ok) {
+        if (!helloDoneRef.current) {
+          helloDoneRef.current = true;
+          setChat((prev) => [
+            ...prev,
+            { id: `self-enter-${Date.now()}`, kind: 'enter', text: `${userRef.current.displayName} 进入了一起看视频`, at: Date.now() },
+          ]);
+        }
+        // 补齐 HTTP 历史请求与 socket 订阅之间的消息空窗（按 id 去重）
+        refetchChat();
       }
     });
     return () => {
+      sock.off('connect', onConnect);
       sock.off('watch:state', onState);
       sock.off('watch:chat', onChat);
       sock.off('watch:notice', onNotice);
@@ -1150,16 +1346,18 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const pct = dur > 0 ? Math.max(0, Math.min(1, shownPos / dur)) : 0;
   const bufPct = Math.max(0, Math.min(1, buf || 0));
   const absDrift = drift === null ? 0 : Math.abs(drift);
-  const chipState: 'ok' | 'warn' | 'paused' | 'hidden' = !watch ? 'hidden' : !watch.playing ? 'paused' : drift === null ? 'ok' : absDrift > 1.5 ? 'warn' : 'ok';
+  const chipState: 'ok' | 'warn' | 'paused' | 'hidden' = !watch ? 'hidden' : !watch.playing ? 'paused' : drift === null ? 'ok' : absDrift > 0.7 ? 'warn' : 'ok';
+  // 服务端记录停在结尾附近即视为「已播完」：对端播放器本地 video 不会触发 ended，仍需与播完端保持一致文案
+  const atEnd = !!watch && !watch.playing && dur > 0 && watch.position >= dur - 0.6;
   const chipText = !watch
     ? ''
     : !watch.playing
-      ? ended
+      ? ended || atEnd
         ? '已播完 · 两端同步'
         : '已暂停 · 两端同步'
       : drift === null
         ? '同步中'
-        : absDrift > 1.5
+        : absDrift > 0.7
           ? `偏差 ${absDrift.toFixed(1)}s · ${drift && drift > 0 ? '我快了' : '我慢了'}`
           : `同步中 · 偏差 ${absDrift.toFixed(1)}s`;
   const gs = goState();
@@ -1305,6 +1503,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
               onTimeUpdate={onTimeUpdate}
               onPlay={onVideoPlay}
               onPause={onVideoPause}
+              onSeeked={onVideoSeeked}
               onEnded={onVideoEnded}
               onError={onVideoError}
               onWaiting={onVideoWaiting}
@@ -1373,22 +1572,25 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
                 onPointerCancel={onBarUp}
                 role="slider"
                 aria-label="播放进度"
+                aria-orientation="horizontal"
                 aria-valuemin={0}
                 aria-valuemax={Math.round(dur)}
                 aria-valuenow={Math.round(shownPos)}
-                tabIndex={-1}
+                aria-valuetext={`${fmtTime(shownPos)} / ${fmtTime(dur)}`}
+                tabIndex={0}
+                onKeyDown={onBarKey}
               >
                 <div className="track"><div className="buf" style={{ width: `${bufPct * 100}%` }} /><div className="fill" style={{ width: `${pct * 100}%` }} /></div>
                 <div className="knob" style={{ left: `${pct * 100}%` }} />
               </div>
               <div className="ctl-row">
-                <button className="iconbtn" type="button" title="播放 / 暂停（两端同步）" disabled={!watch} onClick={togglePlay}>
+                <button className="iconbtn" type="button" title="播放 / 暂停（两端同步）" aria-label={isPlaying ? '暂停（两端同步）' : '播放（两端同步）'} disabled={!watch} onClick={togglePlay}>
                   {isPlaying ? <IcoPause /> : <IcoPlay />}
                 </button>
-                <button className={`iconbtn${switching ? ' busy' : ''}`} type="button" title={switching ? '正在切到下一集…' : '下一集（两端同步）'} disabled={!watch || !nextEpisode || switching} onClick={goNext}>
+                <button className={`iconbtn${switching ? ' busy' : ''}`} type="button" title={switching ? '正在切到下一集…' : '下一集（两端同步）'} aria-label="下一集（两端同步）" disabled={!watch || !nextEpisode || switching} onClick={goNext}>
                   {switching ? <span className="spin" /> : <IcoNext />}
                 </button>
-                <span className="time"><span>{fmtTime(shownPos)}</span> / <span>{fmtTime(dur || (watch?.position ? 0 : 0))}</span></span>
+                <span className="time"><span>{fmtTime(shownPos)}</span> / <span>{fmtTime(dur)}</span></span>
                 {chipState !== 'hidden' ? (
                   <span className={`syncchip ${chipState}`}><i className="dot" /><span>{chipText}</span></span>
                 ) : null}
@@ -1397,11 +1599,11 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
                 ) : null}
                 <span className="ctl-sp" />
                 {watch ? (
-                  <button className="iconbtn ghost" type="button" title={muted ? '开启声音' : '静音'} onClick={toggleMute}>
+                  <button className="iconbtn ghost" type="button" title={muted ? '开启声音' : '静音'} aria-label={muted ? '开启声音' : '静音'} onClick={toggleMute}>
                     {muted ? <IcoMute /> : <IcoVol />}
                   </button>
                 ) : null}
-                <button className="iconbtn ghost" type="button" title={isFs ? '退出全屏' : '全屏'} onClick={toggleFullscreen}>
+                <button className="iconbtn ghost" type="button" title={isFs ? '退出全屏' : '全屏'} aria-label={isFs ? '退出全屏' : '全屏'} onClick={toggleFullscreen}>
                   <IcoFull />
                 </button>
               </div>

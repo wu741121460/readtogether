@@ -6,6 +6,10 @@
  * - 服务端是唯一真实来源：{作品, 集, 线路, 播放地址, position, playing, updatedAt}；
  *   每次操作更新 position 与 updatedAt(服务器时间) 后整份广播，客户端按
  *   expected = position + (serverNow - updatedAt) / 1000 计算当前应处的位置并自动对齐。
+ * - updatedAt 必须是「状态真正生效」的时刻：起播/切集/换线要先完成源站解析再取时间戳，
+ *   否则解析耗时会被算进播放进度，导致一开播就跳过片头、换线后两端进度回退。
+ * - 同一房间的状态变更通过 withRoomLock 串行提交：耗时较长的源站解析放在锁外，
+ *   提交时在锁内重读最新状态，避免并发操作（两端同时暂停/拖动/切集）互相覆盖。
  * - 播放地址是源站带时效签名的 CDN 地址，过期前由 ensureFresh() 重新解析。
  */
 import { q } from './db.js';
@@ -32,6 +36,30 @@ function clampPosition(v) {
 export function registerWatch({ app, io, requireUser, getMembership, newId }) {
   /* ------------------------------ 状态读写 ------------------------------ */
 
+  const roomLocks = new Map(); // roomId -> 队尾 Promise（仅进程内单实例，托管为单进程）
+
+  /** 同一房间的状态变更排队执行，保证「读最新状态 → 提交 → 广播」按顺序发生 */
+  function withRoomLock(roomId, fn) {
+    const prev = roomLocks.get(roomId) || Promise.resolve();
+    const result = prev.then(fn, fn);
+    const tail = result.then(
+      () => {},
+      () => {},
+    );
+    roomLocks.set(roomId, tail);
+    tail.then(() => {
+      if (roomLocks.get(roomId) === tail) roomLocks.delete(roomId);
+    });
+    return result;
+  }
+
+  /** 播放中状态在 at 时刻的实时进度（暂停时就是 position） */
+  function livePositionAt(state, at = Date.now()) {
+    const base = clampPosition(state?.position);
+    if (!state?.playing) return base;
+    return clampPosition(base + Math.max(0, at - Number(state.updatedAt || at)) / 1000);
+  }
+
   async function loadState(roomId) {
     const row = await q.get('SELECT data FROM watch_state WHERE room_id = ?', roomId);
     if (!row) return null;
@@ -52,6 +80,20 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
     );
   }
 
+  /** 在房间锁内提交一次状态变更（rev 单调递增、updatedAt 取提交时刻）并广播 */
+  async function commitState(roomId, prev, patch, by, at = Date.now()) {
+    const state = {
+      ...(prev || {}),
+      ...patch,
+      rev: (Number(prev?.rev) || 0) + 1,
+      updatedAt: at,
+      updatedBy: by,
+    };
+    await saveState(roomId, state, at);
+    broadcastState(roomId, state);
+    return state;
+  }
+
   /** 播放地址过期前重新解析（不改变播放进度与时间基准） */
   async function ensureFresh(roomId, state) {
     if (!state || !state.episodeToken) return state;
@@ -59,7 +101,7 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
     const fresh = state.url && (!exp || exp - Date.now() > 90_000);
     if (fresh) return state;
     try {
-      const play = await resolvePlay(state.episodeToken, state.lineKey);
+      const play = await resolvePlay(state.episodeToken, state.lineKey, { force: true });
       const next = {
         ...state,
         url: play.url,
@@ -168,13 +210,10 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
     const body = req.body || {};
     const action = String(body.action || '');
     if (process.env.WATCH_DEBUG) console.log(`[watch:debug] control by=${user.username} action=${action} body=${JSON.stringify(body)}`);
-    const ts = Date.now();
     const by = { id: user.id, name: user.displayName };
 
     try {
-      const cur = await loadState(roomId);
-      const bump = (prev) => ({ ...prev, rev: (Number(prev?.rev) || 0) + 1, updatedAt: ts, updatedBy: by });
-
+      /* ---------- 起播：源站解析在锁外完成，时间戳取真正生效的时刻 ---------- */
       if (action === 'start') {
         const work = await getEpisodes(String(body.workId || ''));
         const wanted = Number(body.episode) || 1;
@@ -183,121 +222,159 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
         const tPlay = Date.now();
         const play = await resolvePlay(ep.token, body.lineKey ? String(body.lineKey) : '');
         if (process.env.WATCH_DEBUG) console.log(`[watch:debug] start resolvePlay ${Date.now() - tPlay}ms -> ${play.lineLabel}/${play.kind}${body.lineKey && play.lineKey !== body.lineKey ? ' (回退)' : ''}`);
-        const state = bump({
-          workId: work.id,
-          title: work.title,
-          kind: work.kind || '',
-          year: work.year ?? null,
-          poster: work.poster || '',
-          remarks: work.remarks || '',
-          episodeCount: work.episodes.length,
-          episode: ep.number,
-          episodeTitle: ep.title,
-          episodeToken: ep.token,
-          lineKey: play.lineKey,
-          lineLabel: play.lineLabel,
-          lineKind: play.kind,
-          url: play.url,
-          urlExpiresAt: play.expiresAt,
-          position: 0,
-          playing: true,
+        return await withRoomLock(roomId, async () => {
+          const prev = await loadState(roomId);
+          const at = Date.now();
+          const state = await commitState(roomId, prev, {
+            workId: work.id,
+            title: work.title,
+            kind: work.kind || '',
+            year: work.year ?? null,
+            poster: work.poster || '',
+            remarks: work.remarks || '',
+            episodeCount: work.episodes.length,
+            episode: ep.number,
+            episodeTitle: ep.title,
+            episodeToken: ep.token,
+            lineKey: play.lineKey,
+            lineLabel: play.lineLabel,
+            lineKind: play.kind,
+            url: play.url,
+            urlExpiresAt: play.expiresAt,
+            position: 0,
+            playing: true,
+          }, by, at);
+          notice(roomId, {
+            kind: 'start',
+            userId: user.id,
+            displayName: user.displayName,
+            text: `${user.displayName} 开始播放《${work.title}》${ep.title}`,
+            at,
+          });
+          return { state, serverNow: Date.now() };
         });
-        await saveState(roomId, state, ts);
-        broadcastState(roomId, state);
-        notice(roomId, {
-          kind: 'start',
-          userId: user.id,
-          displayName: user.displayName,
-          text: `${user.displayName} 开始播放《${work.title}》${ep.title}`,
-          at: ts,
-        });
-        return { state, serverNow: ts };
       }
 
-      if (!cur || !cur.workId) return reply.code(409).send({ error: '还没有人放片' });
+      if (!['episode', 'line', 'play', 'pause', 'seek'].includes(action)) {
+        return reply.code(400).send({ error: '未知操作' });
+      }
 
+      // 解析用的状态快照（真正提交时会在锁内重读并校验，防止并发覆盖）
+      const snap = await loadState(roomId);
+      if (!snap || !snap.workId) return reply.code(409).send({ error: '还没有人放片' });
+
+      /* ---------- 切集 ---------- */
       if (action === 'episode') {
-        const work = await getEpisodes(String(cur.workId));
+        const work = await getEpisodes(String(snap.workId));
         const wanted = Number(body.episode) || 1;
-        const ep = work.episodes.find((e) => e.number === wanted) || work.episodes.find((e) => e.number === wanted + 1);
+        // 精确匹配；编号有跳号时选下一集；都找不到就明确报错（不再落到 wanted+1 的硬凑逻辑）
+        const ep = work.episodes.find((e) => e.number === wanted) || work.episodes.find((e) => e.number > wanted);
         if (!ep) throw new WatchError('没有这一集', 404);
         const tPlay = Date.now();
+        // 切集时若客户端指定了线路（展开栏里选好的「选集 + 选源」），优先按所选线路解析，而不是沿用旧线路
+        const wantedLine = body.lineKey ? String(body.lineKey) : snap.lineKey;
         let play;
         try {
-          play = await resolvePlay(ep.token, cur.lineKey);
+          play = await resolvePlay(ep.token, wantedLine);
         } catch (e1) {
           if (process.env.WATCH_DEBUG) console.log(`[watch:debug] episode resolvePlay#1 失败 ${Date.now() - tPlay}ms: ${e1?.message || e1}`);
           play = await resolvePlay(ep.token, '');
         }
         if (process.env.WATCH_DEBUG) console.log(`[watch:debug] episode resolvePlay ${Date.now() - tPlay}ms -> ${play.lineLabel}/${play.kind}`);
-        const state = bump({
-          ...cur,
-          episodeCount: work.episodes.length || cur.episodeCount,
-          episode: ep.number,
-          episodeTitle: ep.title,
-          episodeToken: ep.token,
-          lineKey: play.lineKey,
-          lineLabel: play.lineLabel,
-          lineKind: play.kind,
-          url: play.url,
-          urlExpiresAt: play.expiresAt,
-          position: 0,
-          playing: true,
-        });
-        await saveState(roomId, state, ts);
-        broadcastState(roomId, state);
-        notice(roomId, {
-          kind: 'episode',
-          userId: user.id,
-          displayName: user.displayName,
-          text: `${user.displayName} 切到《${cur.title}》${ep.title}`,
-          at: ts,
-        });
-        return { state, serverNow: ts };
-      }
-
-      if (action === 'line') {
-        const lineKey = String(body.lineKey || '');
-        const tPlay = Date.now();
-        const play = await resolvePlay(cur.episodeToken, lineKey);
-        if (process.env.WATCH_DEBUG) console.log(`[watch:debug] line resolvePlay ${Date.now() - tPlay}ms ${lineKey} -> ${play.lineKey}/${play.lineLabel}/${play.kind}${play.lineKey !== lineKey ? ' (回退)' : ''}`);
-        const state = bump({ ...cur, lineKey: play.lineKey, lineLabel: play.lineLabel, lineKind: play.kind, url: play.url, urlExpiresAt: play.expiresAt });
-        await saveState(roomId, state, ts);
-        broadcastState(roomId, state);
-        if (play.lineKey !== cur.lineKey || play.lineLabel !== cur.lineLabel) {
+        return await withRoomLock(roomId, async () => {
+          const cur = await loadState(roomId);
+          if (!cur || !cur.workId) return reply.code(409).send({ error: '还没有人放片' });
+          if (cur.workId !== work.id) throw new WatchError('播放内容已被对方切换，请重试', 409);
+          // 目标集已经在播放：幂等返回，避免重复切集把进度清零
+          if (cur.episode === ep.number && cur.episodeToken === ep.token && cur.playing) {
+            return { state: cur, serverNow: Date.now() };
+          }
+          const at = Date.now();
+          const state = await commitState(roomId, cur, {
+            episodeCount: work.episodes.length || cur.episodeCount,
+            episode: ep.number,
+            episodeTitle: ep.title,
+            episodeToken: ep.token,
+            lineKey: play.lineKey,
+            lineLabel: play.lineLabel,
+            lineKind: play.kind,
+            url: play.url,
+            urlExpiresAt: play.expiresAt,
+            position: 0,
+            playing: true,
+          }, by, at);
           notice(roomId, {
-            kind: 'line',
+            kind: 'episode',
             userId: user.id,
             displayName: user.displayName,
-            text: `${user.displayName} 换到线路「${play.lineLabel}」`,
-            at: ts,
+            text: `${user.displayName} 切到《${cur.title}》${ep.title}`,
+            at,
           });
-        }
-        return { state, serverNow: ts };
+          return { state, serverNow: Date.now() };
+        });
       }
 
-      if (action === 'play' || action === 'pause' || action === 'seek') {
+      /* ---------- 换线路（保留当前进度；retry=true 强制回源重解析） ---------- */
+      if (action === 'line') {
+        const lineKey = String(body.lineKey || '');
+        const force = !!body.retry;
+        const tPlay = Date.now();
+        const play = await resolvePlay(snap.episodeToken, lineKey, { force });
+        if (process.env.WATCH_DEBUG) console.log(`[watch:debug] line resolvePlay ${Date.now() - tPlay}ms ${lineKey} force=${force} -> ${play.lineKey}/${play.lineLabel}/${play.kind}${play.lineKey !== lineKey ? ' (回退)' : ''}`);
+        return await withRoomLock(roomId, async () => {
+          const cur = await loadState(roomId);
+          if (!cur || !cur.workId) return reply.code(409).send({ error: '还没有人放片' });
+          if (cur.episodeToken !== snap.episodeToken) throw new WatchError('剧集已被对方切换，请重试', 409);
+          const at = Date.now();
+          // 换线不重置进度：取当前实时进度作为基准，再允许客户端上报的当前播放点（仅当与实时进度相差 5s 以内，避免媒体未就绪时的 0 把进度拉回开头）
+          const live = livePositionAt(cur, at);
+          let position = live;
+          const wantedPos = Number(body.position);
+          if (Number.isFinite(wantedPos) && Math.abs(clampPosition(wantedPos) - live) <= 5) position = clampPosition(wantedPos);
+          const state = await commitState(roomId, cur, {
+            lineKey: play.lineKey,
+            lineLabel: play.lineLabel,
+            lineKind: play.kind,
+            url: play.url,
+            urlExpiresAt: play.expiresAt,
+            position,
+          }, by, at);
+          if (play.lineKey !== cur.lineKey || play.lineLabel !== cur.lineLabel) {
+            notice(roomId, {
+              kind: 'line',
+              userId: user.id,
+              displayName: user.displayName,
+              text: `${user.displayName} 换到线路「${play.lineLabel}」`,
+              at,
+            });
+          }
+          return { state, serverNow: Date.now() };
+        });
+      }
+
+      /* ---------- 播放 / 暂停 / 拖动：锁内读最新状态后提交 ---------- */
+      return await withRoomLock(roomId, async () => {
+        let cur = await loadState(roomId);
+        if (!cur || !cur.workId) return reply.code(409).send({ error: '还没有人放片' });
         if (cur.episodeToken && !cur.url) {
           // 理论不会发生；保守起见补一次解析
           const fresh = await ensureFresh(roomId, { ...cur, url: '', urlExpiresAt: 0 });
-          cur.url = fresh.url;
-          cur.urlExpiresAt = fresh.urlExpiresAt;
+          cur = { ...cur, url: fresh.url, urlExpiresAt: fresh.urlExpiresAt };
         }
-        const position = body.position === undefined ? cur.position : clampPosition(body.position);
-        const state = bump({
-          ...cur,
-          position,
-          playing: action === 'pause' ? false : action === 'play' ? true : !!cur.playing,
-        });
-        await saveState(roomId, state, ts);
-        broadcastState(roomId, state);
-        return { state, serverNow: ts };
-      }
-
-      return reply.code(400).send({ error: '未知操作' });
+        const at = Date.now();
+        const rawPos = Number(body.position);
+        const hasPos = body.position !== undefined && body.position !== null && body.position !== '' && Number.isFinite(rawPos);
+        let position;
+        if (hasPos) position = clampPosition(rawPos);
+        else if (action === 'pause' || action === 'seek') position = livePositionAt(cur, at);
+        else position = clampPosition(cur.position);
+        const playing = action === 'pause' ? false : action === 'play' ? true : !!cur.playing;
+        const state = await commitState(roomId, cur, { position, playing }, by, at);
+        return { state, serverNow: Date.now() };
+      });
     } catch (err) {
       const status = err instanceof WatchError ? err.status : 500;
-      if (process.env.WATCH_DEBUG) console.log(`[watch:debug] control ${action} 失败 ${Date.now() - ts}ms: ${err?.message || err}`);
+      if (process.env.WATCH_DEBUG) console.log(`[watch:debug] control ${action} 失败: ${err?.message || err}`);
       if (status >= 500) console.error('[watch] control', action, err?.message || err);
       return reply.code(status).send({ error: err?.message || '操作失败' });
     }

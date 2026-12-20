@@ -1200,6 +1200,12 @@ img { -webkit-user-drag: none; }
 .watch-view .bar .fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: linear-gradient(90deg, #e58a5f, #f4b58e); }
 .watch-view .bar .knob { position: absolute; top: 50%; left: 0; width: 12px; height: 12px; border-radius: 50%; background: #fff; transform: translate(-50%, -50%); box-shadow: 0 1px 5px rgba(0, 0, 0, 0.45); opacity: 0; transition: opacity 0.15s; pointer-events: none; }
 .watch-view .bar:hover .knob, .watch-view .bar.drag .knob { opacity: 1; }
+.watch-view .bar:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.92); outline-offset: 3px; border-radius: 999px; }
+.watch-view .bar:focus-visible .knob { opacity: 1; }
+@media (pointer: coarse) {
+  .watch-view .bar { height: 28px; }
+  .watch-view .bar .knob { opacity: 0.92; width: 14px; height: 14px; }
+}
 .watch-view .ctl-row { display: flex; align-items: center; gap: 9px; margin-top: 2px; min-height: 34px; }
 .watch-view .iconbtn { width: 34px; height: 34px; border-radius: 10px; border: 0; background: rgba(255, 255, 255, 0.13); color: #fff; display: grid; place-items: center; cursor: pointer; font-size: 14px; flex: none; transition: background 0.15s; }
 .watch-view .iconbtn:hover { background: rgba(255, 255, 255, 0.24); }
@@ -1386,6 +1392,11 @@ img { -webkit-user-drag: none; }
   .watch-view .wtitle { flex: 1 1 100%; order: 5; }
   .watch-view .wtop-sp { display: none; }
   .watch-view .ctl-group { margin-left: auto; }
+  /* 窄屏控制栏：时间与同步胶囊换到第二行，避免右侧静音/全屏按钮被挤出播放器范围 */
+  .watch-view .ctl-row { flex-wrap: wrap; gap: 5px 6px; }
+  .watch-view .ctl-row .time { order: 10; }
+  .watch-view .ctl-row .syncchip { order: 11; }
+  .watch-view .ctl-row .alignbtn { order: 12; }
 }
 @media (prefers-reduced-motion: reduce) {
   .watch-view *, .watch-view *::before, .watch-view *::after { animation-duration: 0.001s !important; transition-duration: 0.001s !important; }

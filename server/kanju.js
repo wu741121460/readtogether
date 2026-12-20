@@ -13,8 +13,9 @@
  */
 import crypto from 'node:crypto';
 
-const ORIGIN = 'https://kanju42.com';
-const SIGN_KEY = '557d0e4ae929f438da6bd84412374e6086b8af09b3fed54bf22601d5bf8c54a0';
+// 源站地址与签名密钥；KANJU_ORIGIN / KANJU_SIGN_KEY 仅供自动化测试指向本地替身，线上不设置
+const ORIGIN = process.env.KANJU_ORIGIN || 'https://kanju42.com';
+const SIGN_KEY = process.env.KANJU_SIGN_KEY || '557d0e4ae929f438da6bd84412374e6086b8af09b3fed54bf22601d5bf8c54a0';
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
 const CLIENT_HEADERS = {
@@ -279,10 +280,11 @@ function mapLine(o, i) {
   };
 }
 
-export async function getLines(episodeToken) {
+export async function getLines(episodeToken, { force = false } = {}) {
   const token = String(episodeToken || '').trim();
   if (!token || token.length > 400) throw new WatchError('集数标识无效', 400);
-  return cached(`lines:${token}`, 10 * 60 * 1000, async () => {
+  const key = `lines:${token}`;
+  async function fetchLines() {
     const data = await upstreamJson(
       `/v1/playback/resolve/${encodeURIComponent(token)}?view=compact`,
       { timeout: 25000 },
@@ -295,13 +297,23 @@ export async function getLines(episodeToken) {
     const off = [...official].sort((a, b) => Number(b.selected) - Number(a.selected)).slice(0, 3);
     const alt = hls.slice(0, 3).map((l) => ({ ...l, official: false }));
     return { token, lines: [...off, ...alt] };
-  });
+  }
+  if (force) {
+    // 强制重取（自动重试 / 换线失败后）：绕过 10 分钟线路缓存，用最新结果回填
+    const out = await fetchLines();
+    cacheSet(key, out, 10 * 60 * 1000);
+    return out;
+  }
+  return cached(key, 10 * 60 * 1000, fetchLines);
 }
 
-/** 取可播地址：官方线路走 resolve-line 换带签名 CDN 地址；m3u8 备用线路直接用源站给的直链 */
-export async function resolvePlay(episodeToken, preferredKey) {
+/**
+ * 取可播地址：官方线路走 resolve-line 换带签名 CDN 地址；m3u8 备用线路直接用源站给的直链。
+ * force=true 时绕过线路列表与票据地址缓存，重新向源站解析（客户端点重试或换线时使用）。
+ */
+export async function resolvePlay(episodeToken, preferredKey, { force = false } = {}) {
   const token = String(episodeToken || '').trim();
-  const { lines } = await getLines(token);
+  const { lines } = await getLines(token, { force });
   if (!lines.length) throw new WatchError('这部片暂时没有可用的线路', 404);
   const pick =
     (preferredKey && lines.find((l) => l.key === preferredKey)) ||
@@ -311,7 +323,7 @@ export async function resolvePlay(episodeToken, preferredKey) {
     return { url: pick.url, kind: pick.kind, lineKey: pick.key, lineLabel: pick.label, expiresAt: null };
   }
   const cacheKey = `play:${pick.ticket}`;
-  const hit = cacheGet(cacheKey);
+  const hit = force ? undefined : cacheGet(cacheKey);
   if (hit) return hit;
   const r = await upstreamJson('/v1/playback/resolve-line?view=compact', {
     method: 'POST',
