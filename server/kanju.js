@@ -83,17 +83,34 @@ async function upstreamJson(pathWithQuery, opts = {}) {
     try {
       const r = await upstream(pathWithQuery, opts);
       if (r.status >= 200 && r.status < 300 && r.data) return r.data;
-      // 4xx 不重试；5xx 重试一次
-      lastErr = new WatchError(`源站接口返回 ${r.status}`, r.status >= 500 ? 502 : 502);
-      if (r.status < 500) break;
+      // 把源站状态码翻译成「发生了什么 + 怎么办」的提示：4xx 不重试；5xx 重试一次
+      const st = r.status;
+      let msg;
+      let status;
+      if (st === 404) {
+        status = 404;
+        msg = '片源站没有这部片或这一集了（404），请换一部片或刷新片库再试';
+      } else if (st === 429) {
+        status = 502;
+        msg = '片源站请求太频繁（429），请等几秒再试，或换一条线路';
+      } else if (st >= 500) {
+        status = 502;
+        msg = `片源站暂时不稳定（${st}），请等几秒重试，或换一条线路`;
+      } else {
+        status = 502;
+        msg = `片源站暂时拒绝了请求（${st}），请稍后重试，或换一条线路`;
+      }
+      lastErr = new WatchError(msg, status);
+      if (st < 500) break;
     } catch (err) {
-      lastErr = err;
       if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
-        lastErr = new WatchError('源站响应超时', 504);
+        lastErr = new WatchError('片源站响应超时（504），请稍后重试，或换一条线路', 504);
+      } else {
+        lastErr = new WatchError('连接片源站失败（可能是网络波动），请稍后重试，或换一条线路', 502);
       }
     }
   }
-  throw lastErr || new WatchError('源站接口不可用', 502);
+  throw lastErr || new WatchError('片源站暂时不可用，请稍后重试，或换一条线路', 502);
 }
 
 /* ------------------------------ 内存缓存 ------------------------------ */
@@ -214,26 +231,49 @@ export async function getEpisodes(workId) {
   const id = String(workId || '').trim();
   if (!id || id.length > 200) throw new WatchError('片目 ID 无效', 400);
   return cached(`eps:${id}`, 25 * 60 * 1000, async () => {
-    let data;
-    try {
-      data = await upstreamJson(
-        `/v1/catalog/${encodeURIComponent(id)}/episodes?limit=100&offset=0&fallback=default`,
-        { timeout: 30000 },
-      );
-    } catch {
-      // 兜底：个别片目只有 /v1/catalog/{id} 会带出集列表
-      const full = await upstreamJson(`/v1/catalog/${encodeURIComponent(id)}`, { timeout: 60000 });
-      data = full;
+    // 源站选集接口按页返回（默认 100/页，综艺/短剧常超过 100 集）：
+    // 依据 episode_pagination.has_more 继续翻页，最多 10 页（1000 集），后续页失败保留已取到的部分
+    const LIMIT = 100;
+    let meta0 = null;
+    let rawEps = [];
+    let offset = 0;
+    for (let page = 0; page < 10; page++) {
+      let data;
+      try {
+        data = await upstreamJson(
+          `/v1/catalog/${encodeURIComponent(id)}/episodes?limit=${LIMIT}&offset=${offset}&fallback=default`,
+          { timeout: 30000 },
+        );
+      } catch (err) {
+        if (page === 0) {
+          // 兜底：个别片目只有 /v1/catalog/{id} 会带出集列表
+          const full = await upstreamJson(`/v1/catalog/${encodeURIComponent(id)}`, { timeout: 60000 });
+          meta0 = full;
+          rawEps = Array.isArray(full.episodes) ? full.episodes : [];
+        }
+        break;
+      }
+      if (!meta0) meta0 = data;
+      const list = Array.isArray(data.episodes) ? data.episodes : [];
+      rawEps = rawEps.concat(list);
+      const pg = data.episode_pagination || {};
+      const total = Number(pg.total_count ?? data.episode_count ?? meta0.episode_count) || 0;
+      const hasMore = typeof pg.has_more === 'boolean' ? pg.has_more : list.length >= LIMIT;
+      if (!list.length || !hasMore) break;
+      offset += list.length;
+      if (total && rawEps.length >= total) break;
     }
-    const episodes = (data.episodes || [])
-      .filter((e) => e && e.token)
+    const seenTokens = new Set();
+    const episodes = rawEps
+      .filter((e) => e && e.token && !seenTokens.has(String(e.token)) && seenTokens.add(String(e.token)))
       .map((e) => ({
         number: Number(e.number) || 0,
         title: String(e.title || (Number(e.number) ? `第${e.number}集` : '正片')),
         token: String(e.token),
       }))
       .sort((a, b) => a.number - b.number);
-    if (!episodes.length) throw new WatchError('这部片暂时没有可播放的集', 404);
+    if (!episodes.length) throw new WatchError('这部片暂时没有可播放的集，请换一部片试试', 404);
+    const data = meta0;
     let meta = findCachedCard(id);
     if (!meta) {
       // 没有缓存过卡片信息时，再取一次详情补全标题与封面（失败不阻塞选集）
@@ -265,15 +305,19 @@ function lineKeyOf(o) {
 }
 
 function mapLine(o, i) {
-  const isHls = o.url_kind === 'm3u8' || (typeof o.url === 'string' && /\.m3u8(\?|$)/i.test(o.url));
-  const needsTicket = typeof o.url === 'string' && o.url.startsWith('resolve://');
+  const rawUrl = typeof o.url === 'string' ? o.url : '';
+  const isHls =
+    o.url_kind === 'm3u8' ||
+    /m3u8/i.test(String(o.play_from || '') + String(o.url_kind || '')) ||
+    /\.m3u8(\?|$)/i.test(rawUrl);
+  const needsTicket = rawUrl.startsWith('resolve://');
   return {
     key: lineKeyOf(o),
     label: String(o.label || o.provider_name || `线路 ${i + 1}`),
     kind: isHls ? 'm3u8' : 'mp4',
     mode: needsTicket ? 'ticket' : 'direct',
-    ticket: needsTicket ? o.url.slice('resolve://'.length) : '',
-    url: !needsTicket && typeof o.url === 'string' ? o.url : '',
+    ticket: needsTicket ? rawUrl.slice('resolve://'.length) : '',
+    url: !needsTicket ? rawUrl : '',
     selected: !!o.selected,
     official: !isHls && (needsTicket || /官方|official/i.test(String(o.provider_id || '') + String(o.label || ''))),
     quality: /4k/i.test(String(o.label)) ? '4K' : /1080/i.test(String(o.label)) ? '1080P' : /720|高清/.test(String(o.label)) ? '高清' : '',
@@ -290,13 +334,26 @@ export async function getLines(episodeToken, { force = false } = {}) {
       { timeout: 25000 },
     );
     const raw = Array.isArray(data.line_options) ? data.line_options : [];
-    const mapped = raw.map(mapLine).filter((l) => (l.mode === 'ticket' ? l.ticket : l.url));
-    const official = mapped.filter((l) => l.official);
-    const hls = mapped.filter((l) => l.kind === 'm3u8' && l.url);
-    // 官方线路按源站排序（selected 在最前），最多给 3 条；第三方 m3u8 只挑 3 条做备用，避免列表过长
-    const off = [...official].sort((a, b) => Number(b.selected) - Number(a.selected)).slice(0, 3);
-    const alt = hls.slice(0, 3).map((l) => ({ ...l, official: false }));
-    return { token, lines: [...off, ...alt] };
+    // 源站一集通常有 20~30+ 条线路（多条官方 + 多家第三方直连）：
+    // 按播放地址去重（不同 provider 可能指向同一地址），同 key 的重复项追加序号保证 lineKey 唯一，
+    // 官方线路全部保留（推荐在前），第三方备用线路全部保留（最多 28 条），不再只截 3+3。
+    const seenUrl = new Set();
+    const keyCount = new Map();
+    const mapped = [];
+    for (const o of raw) {
+      const l = mapLine(o, mapped.length);
+      const sig = l.mode === 'ticket' ? `ticket:${l.ticket}` : String(l.url || '');
+      if (!sig || sig === 'ticket:' || seenUrl.has(sig)) continue;
+      seenUrl.add(sig);
+      let uniqueKey = l.key;
+      const c = keyCount.get(uniqueKey) || 0;
+      keyCount.set(uniqueKey, c + 1);
+      if (c > 0) uniqueKey = `${uniqueKey}#${c + 1}`;
+      mapped.push({ ...l, key: uniqueKey });
+    }
+    const official = mapped.filter((l) => l.official).sort((a, b) => Number(b.selected) - Number(a.selected));
+    const alt = mapped.filter((l) => !l.official).map((l) => ({ ...l, official: false }));
+    return { token, lines: [...official.slice(0, 12), ...alt.slice(0, 28)] };
   }
   if (force) {
     // 强制重取（自动重试 / 换线失败后）：绕过 10 分钟线路缓存，用最新结果回填
@@ -314,7 +371,7 @@ export async function getLines(episodeToken, { force = false } = {}) {
 export async function resolvePlay(episodeToken, preferredKey, { force = false } = {}) {
   const token = String(episodeToken || '').trim();
   const { lines } = await getLines(token, { force });
-  if (!lines.length) throw new WatchError('这部片暂时没有可用的线路', 404);
+  if (!lines.length) throw new WatchError('这部片暂时没有可用的线路，请换一部片或稍后再试', 404);
   const pick =
     (preferredKey && lines.find((l) => l.key === preferredKey)) ||
     lines.find((l) => l.selected) ||
@@ -332,7 +389,7 @@ export async function resolvePlay(episodeToken, preferredKey, { force = false } 
   });
   const line = r?.line || {};
   const url = typeof line.url === 'string' ? line.url : '';
-  if (!url || url.startsWith('resolve://')) throw new WatchError('这条线路暂时解析不出播放地址', 502);
+  if (!url || url.startsWith('resolve://')) throw new WatchError('这条线路暂时解析不出播放地址，请换一条线路试试', 502);
   let expiresAt = null;
   try {
     const exp = Number(new URL(url).searchParams.get('x-expires'));

@@ -32,7 +32,13 @@ export async function api<T = any>(path: string, options: { method?: string; bod
     data = null;
   }
   if (!res.ok) {
-    throw new ApiError(data?.error || `请求失败（${res.status}）`, res.status);
+    // 兜底文案也写清「发生了什么 + 怎么办」，避免只看到「请求失败（502）」不知道如何处理
+    const byStatus: Record<number, string> = {
+      502: '片源站暂时不稳定（502），请等几秒后重试，或换一条线路',
+      504: '片源站响应超时（504），请稍后重试，或换一条线路',
+      500: '服务暂时出了点问题（500），请稍后重试',
+    };
+    throw new ApiError(data?.error || byStatus[res.status] || `请求失败（${res.status}），请稍后重试`, res.status);
   }
   return data as T;
 }

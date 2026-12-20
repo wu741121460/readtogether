@@ -33,6 +33,26 @@ function clampPosition(v) {
   return Math.max(0, Math.min(MAX_POSITION, Math.round(n * 10) / 10));
 }
 
+/**
+ * 解析请求指定的集：优先按集标识 episodeToken 精确匹配
+ * （综艺等同一「期号 number」会对应很多条视频，只按 number 会选错/撞车）；
+ * 兼容旧客户端只传 number：精确命中同号第一条，allowNext=true 时退而取下一号。
+ */
+function resolveWantedEpisode(episodes, body, { allowNext = false } = {}) {
+  const tk = typeof body?.episodeToken === 'string' ? body.episodeToken.trim() : '';
+  if (tk) return episodes.find((e) => e.token === tk) || null;
+  const raw = body?.episode;
+  const wanted = raw === undefined || raw === null || raw === '' ? NaN : Number(raw);
+  if (!Number.isFinite(wanted)) return null;
+  const exact = episodes.find((e) => e.number === wanted);
+  if (exact) return exact;
+  return allowNext ? episodes.find((e) => e.number > wanted) || null : null;
+}
+
+function tokenGiven(body) {
+  return typeof body?.episodeToken === 'string' && body.episodeToken.trim() !== '';
+}
+
 export function registerWatch({ app, io, requireUser, getMembership, newId }) {
   /* ------------------------------ 状态读写 ------------------------------ */
 
@@ -135,7 +155,7 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
       return data;
     } catch (err) {
       const status = err instanceof WatchError ? err.status : 502;
-      return reply.code(status).send({ error: err?.message || '片库读取失败' });
+      return reply.code(status).send({ error: err instanceof WatchError ? err.message : '片库暂时读不出来，请稍后重试' });
     }
   });
 
@@ -146,7 +166,7 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
       return await searchCatalog(req.query?.q);
     } catch (err) {
       const status = err instanceof WatchError ? err.status : 502;
-      return reply.code(status).send({ error: err?.message || '搜索失败' });
+      return reply.code(status).send({ error: err instanceof WatchError ? err.message : '搜索暂时不可用，请稍后重试' });
     }
   });
 
@@ -159,7 +179,7 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
       return { work };
     } catch (err) {
       const status = err instanceof WatchError ? err.status : 502;
-      return reply.code(status).send({ error: err?.message || '选集读取失败' });
+      return reply.code(status).send({ error: err instanceof WatchError ? err.message : '选集暂时读不出来，请稍后重试' });
     }
   });
 
@@ -171,7 +191,7 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
       return await getLines(String(req.query?.token || ''));
     } catch (err) {
       const status = err instanceof WatchError ? err.status : 502;
-      return reply.code(status).send({ error: err?.message || '线路读取失败' });
+      return reply.code(status).send({ error: err instanceof WatchError ? err.message : '线路列表暂时读不出来，请稍后重试' });
     }
   });
 
@@ -216,9 +236,10 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
       /* ---------- 起播：源站解析在锁外完成，时间戳取真正生效的时刻 ---------- */
       if (action === 'start') {
         const work = await getEpisodes(String(body.workId || ''));
-        const wanted = Number(body.episode) || 1;
-        const ep = work.episodes.find((e) => e.number === wanted) || work.episodes[0];
-        if (!ep) throw new WatchError('这部片暂时没有可播放的集', 404);
+        let ep = resolveWantedEpisode(work.episodes, body);
+        // 老客户端只传 episode=1 / 不传：找不到时回退到第一集；带 episodeToken 却找不到则不猜，明确报错
+        if (!ep && !tokenGiven(body)) ep = work.episodes[0];
+        if (!ep) throw new WatchError(tokenGiven(body) ? '这一集已不存在，请刷新选集后重选' : '这部片暂时没有可播放的集，请换一部片试试', 404);
         const tPlay = Date.now();
         const play = await resolvePlay(ep.token, body.lineKey ? String(body.lineKey) : '');
         if (process.env.WATCH_DEBUG) console.log(`[watch:debug] start resolvePlay ${Date.now() - tPlay}ms -> ${play.lineLabel}/${play.kind}${body.lineKey && play.lineKey !== body.lineKey ? ' (回退)' : ''}`);
@@ -266,10 +287,9 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
       /* ---------- 切集 ---------- */
       if (action === 'episode') {
         const work = await getEpisodes(String(snap.workId));
-        const wanted = Number(body.episode) || 1;
-        // 精确匹配；编号有跳号时选下一集；都找不到就明确报错（不再落到 wanted+1 的硬凑逻辑）
-        const ep = work.episodes.find((e) => e.number === wanted) || work.episodes.find((e) => e.number > wanted);
-        if (!ep) throw new WatchError('没有这一集', 404);
+        // 优先按 episodeToken 精确定位（同号多集时不会选错）；只传 number 时精确匹配第一条，编号有跳号则取下一号
+        const ep = resolveWantedEpisode(work.episodes, body, { allowNext: !tokenGiven(body) });
+        if (!ep) throw new WatchError(tokenGiven(body) ? '这一集已不存在，请刷新选集后重选' : '没有这一集，请换一集试试', 404);
         const tPlay = Date.now();
         // 切集时若客户端指定了线路（展开栏里选好的「选集 + 选源」），优先按所选线路解析，而不是沿用旧线路
         const wantedLine = body.lineKey ? String(body.lineKey) : snap.lineKey;
@@ -376,7 +396,7 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
       const status = err instanceof WatchError ? err.status : 500;
       if (process.env.WATCH_DEBUG) console.log(`[watch:debug] control ${action} 失败: ${err?.message || err}`);
       if (status >= 500) console.error('[watch] control', action, err?.message || err);
-      return reply.code(status).send({ error: err?.message || '操作失败' });
+      return reply.code(status).send({ error: err instanceof WatchError ? err.message : '这次操作没有成功，请稍后重试' });
     }
   });
 

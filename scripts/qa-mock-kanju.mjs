@@ -8,10 +8,14 @@
  *   official:main   官方线路 A（selected）
  *   official:backup 官方线路 B
  *   official:retry  官方重试线：首次 resolve-line 故意返回 404 坏地址，之后返回可用地址（验证强制重解析）
+ *   official:stall  慢速线路：解析到始终不返回数据的媒体地址（模拟劣质线路加载卡死，验证卡顿看护与自动换线）
+ *   另有 5 条第三方直连线路（含 1 条重复地址、1 条同 provider 不同地址），验证线路完整性与去重
  * 可调开关（state）：
- *   slowAMs         resolve-line(tA) 的延迟毫秒数（模拟源站慢，验证起播不跳片头）
- *   retryBadLeft    tRetry 还需返回几次坏地址（默认 1）
- *   resolveDelayMs  所有 resolve 调用的基础延迟（模拟上游慢）
+ *   slowAMs          resolve-line(tA) 的延迟毫秒数（模拟源站慢，验证起播不跳片头）
+ *   retryBadLeft     tRetry 还需返回几次坏地址（默认 1）
+ *   resolveDelayMs   所有 resolve 调用的基础延迟（模拟上游慢）
+ *   episodePageSize  选集接口每页最多返回多少条（>0 时强制分页，验证服务端翻页取全集）
+ *   failSearchStatus 搜索接口直接返回该 HTTP 状态码（验证 4xx/5xx 的友好错误文案）
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -20,6 +24,17 @@ import path from 'node:path';
 const WORKS = [
   { id: 'w-series', title: '测试剧场', kind: 'series', year: 2026, remarks: '全 4 集', episodeCount: 4 },
   { id: 'w-movie', title: '测试电影', kind: 'movie', year: 2025, remarks: '正片', episodeCount: 1 },
+  { id: 'w-variety', title: '测试综艺', kind: 'variety', year: 2026, remarks: '全 6 期', episodeCount: 6 },
+];
+
+// 综艺：同一期号（number）对应多条视频，标题较长 —— 复刻线上综艺选集「同号多集」的数据形态
+const VARIETY_EPS = [
+  { number: 0, title: '2026-10-01 先导 上', token: 'tok-w-variety-1' },
+  { number: 0, title: '2026-10-01 先导 下', token: 'tok-w-variety-2' },
+  { number: 1, title: '2026-10-10 第1期 上 正片 超长标题测试', token: 'tok-w-variety-3' },
+  { number: 1, title: '2026-10-10 第1期 下 正片', token: 'tok-w-variety-4' },
+  { number: 2, title: '2026-10-17 第2期 上', token: 'tok-w-variety-5' },
+  { number: 2, title: '2026-10-17 第2期 加更', token: 'tok-w-variety-6' },
 ];
 
 function workById(id) {
@@ -27,6 +42,7 @@ function workById(id) {
 }
 
 function episodesOf(w) {
+  if (w.id === 'w-variety') return VARIETY_EPS.map((e) => ({ ...e }));
   const n = w.episodeCount;
   return Array.from({ length: n }, (_, i) => ({
     number: i + 1,
@@ -52,9 +68,18 @@ async function readBody(req) {
 }
 
 export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {}) {
-  const state = { slowAMs: 0, retryBadLeft: 1, retryBad: {}, resolveDelayMs: 0, calls: [] };
+  const state = {
+    slowAMs: 0,
+    retryBadLeft: 1,
+    retryBad: {},
+    resolveDelayMs: 0,
+    episodePageSize: 0,
+    failSearchStatus: 0,
+    calls: [],
+  };
   let seq = 0;
   let base = '';
+  const hanging = new Set(); // 模拟卡顿线路：保持连接不返回数据，关闭时强制销毁避免 close 挂住
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const epSuffix = (token) => {
@@ -69,6 +94,16 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
       { provider_id: 'official', play_from: 'backup', label: '官方线路 B', url_kind: 'mp4', url: 'resolve://tB' },
       // 重试线票据按集区分：每集第一次 resolve-line 都先返回坏地址（验证客户端自动重试 + 服务端强制重解析）
       { provider_id: 'official', play_from: 'retry', label: '官方重试线', url_kind: 'mp4', url: `resolve://tRetry:${suf}` },
+      { provider_id: 'official', play_from: 'stall', label: '慢速线路（模拟卡顿）', url_kind: 'mp4', url: 'resolve://tStall' },
+      // 第三方直连线路（online 源站 url_kind 常为 unknown，地址以 .m3u8 结尾）
+      { provider_id: 'altone', play_from: 'm3u8', label: '备用线路 一', url_kind: 'unknown', url: `https://alt1.example-hls.test/hls/${suf}/index.m3u8` },
+      { provider_id: 'alttwo', play_from: 'm3u8', label: '备用线路 二', url_kind: 'unknown', url: `https://alt2.example-hls.test/hls/${suf}/index.m3u8` },
+      { provider_id: 'altthree', play_from: 'm3u8', label: '备用线路 三', url_kind: 'unknown', url: `https://alt3.example-hls.test/hls/${suf}/index.m3u8` },
+      { provider_id: 'altfour', play_from: 'm3u8', label: '备用线路 四', url_kind: 'unknown', url: `https://alt4.example-hls.test/hls/${suf}/index.m3u8` },
+      // 与备用线路 一 相同地址（不同 provider）：服务端按播放地址去重，不应重复出现
+      { provider_id: 'altdup', play_from: 'm3u8', label: '备用线路 重复地址', url_kind: 'unknown', url: `https://alt1.example-hls.test/hls/${suf}/index.m3u8` },
+      // 同 provider/play_from 不同地址：服务端起唯一 key（追加 #2）保留两条
+      { provider_id: 'altone', play_from: 'm3u8', label: '备用线路 一 · 备用域名', url_kind: 'unknown', url: `https://alt1b.example-hls.test/hls/${suf}/index.m3u8` },
     ];
   }
 
@@ -80,6 +115,9 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
       if (req.method === 'GET' && p === '/v1/browse/catalog') {
         const q = String(u.searchParams.get('q') || '').trim();
         state.calls.push(`catalog:${q}`);
+        if (q && state.failSearchStatus) {
+          return sendJson(res, state.failSearchStatus, { error: 'mock upstream failure' });
+        }
         const cards = WORKS.filter((w) => !q || w.title.includes(q)).map((w) => ({
           id: w.id,
           title: w.title,
@@ -97,7 +135,24 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
         const w = workById(decodeURIComponent(mEps[1]));
         if (!w) return sendJson(res, 404, { error: 'not found' });
         state.calls.push(`episodes:${w.id}`);
-        return sendJson(res, 200, { episodes: episodesOf(w) });
+        const all = episodesOf(w);
+        const qLimit = Math.max(1, Math.min(100, Number(u.searchParams.get('limit')) || 100));
+        const pageSize = state.episodePageSize > 0 ? Math.min(qLimit, state.episodePageSize) : qLimit;
+        const offset = Math.max(0, Number(u.searchParams.get('offset')) || 0);
+        const slice = all.slice(offset, offset + pageSize);
+        return sendJson(res, 200, {
+          title: w.title,
+          content_kind: w.kind,
+          episode_count: all.length,
+          episode_pagination: {
+            offset,
+            limit: pageSize,
+            returned_count: slice.length,
+            total_count: all.length,
+            has_more: offset + slice.length < all.length,
+          },
+          episodes: slice,
+        });
       }
 
       const mCat = /^\/v1\/catalog\/([^/]+)$/.exec(p);
@@ -128,6 +183,10 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
         state.calls.push(`resolve-line:${ticket}`);
         if (ticket === 'tA' && state.slowAMs) await sleep(state.slowAMs);
         if (state.resolveDelayMs) await sleep(state.resolveDelayMs);
+        if (ticket === 'tStall') {
+          seq += 1;
+          return sendJson(res, 200, { line: { url: `${base}/media/stall-hang-${seq}.mp4`, url_kind: 'mp4' } });
+        }
         if (ticket.startsWith('tRetry')) {
           const left = state.retryBad[ticket] ?? state.retryBadLeft;
           if (left > 0) {
@@ -142,6 +201,12 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
 
       if ((req.method === 'GET' || req.method === 'HEAD') && p.startsWith('/media/')) {
         const rel = decodeURIComponent(p.slice('/media/'.length));
+        // 模拟劣质线路：连接建立后一直不返回数据（客户端会停在加载中）
+        if (rel.startsWith('stall-')) {
+          hanging.add(res);
+          res.on('close', () => hanging.delete(res));
+          return;
+        }
         const file = path.join(mediaDir, rel);
         const safe = path.resolve(file).startsWith(path.resolve(mediaDir)) && fs.existsSync(file) && fs.statSync(file).isFile();
         if (!safe) {
@@ -186,6 +251,18 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
   return {
     url: base,
     state,
-    close: () => new Promise((resolve) => server.close(() => resolve())),
+    close: () =>
+      new Promise((resolve) => {
+        for (const r of hanging) {
+          try {
+            r.destroy();
+          } catch {}
+        }
+        hanging.clear();
+        try {
+          server.closeAllConnections?.();
+        } catch {}
+        server.close(() => resolve());
+      }),
   };
 }

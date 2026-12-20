@@ -529,6 +529,61 @@ await group('A08', '自动重试链路：retry=true 绕过缓存向源站重新�
   check('A08', '再次 retry=true：每次都会回源取新地址（不命中旧缓存）', again.status === 200 && callsAfterAgain === 3 && again.json?.state?.url !== goodSt.url, `calls=${callsAfterAgain} changed=${again.json?.state?.url !== goodSt?.url}`);
 });
 
+await group('A09', '综艺选集（同号多集/长标题/分页）、线路完整性与友好错误文案', async () => {
+  // 1) 分页：强制源站每页 2 条，服务端应翻页取全 6 集（综艺同一期号对应多条视频）
+  mock.state.episodePageSize = 2;
+  mock.state.calls.length = 0;
+  const det = await call(linCookie, 'GET', '/api/watch/detail?id=w-variety');
+  mock.state.episodePageSize = 0;
+  const work = det.json?.work;
+  const epCalls = mock.state.calls.filter((c) => c === 'episodes:w-variety').length;
+  results.info.variety = { epCalls, total: work?.episodes?.length, episodeCount: work?.episodeCount, titles: (work?.episodes || []).map((e) => e.title) };
+  check('A09', '源站分页（2 条/页）时服务端自动翻页取全 6 集', det.status === 200 && work?.episodes?.length === 6 && work?.episodeCount === 6 && epCalls === 3, `status=${det.status} eps=${work?.episodes?.length} episodeCount=${work?.episodeCount} pages=${epCalls}`);
+  check('A09', '同号多集完整保留：编号序列 0,0,1,1,2,2 且各自 token 不同', JSON.stringify(work?.episodes?.map((e) => e.number)) === JSON.stringify([0, 0, 1, 1, 2, 2]) && new Set(work?.episodes?.map((e) => e.token)).size === 6, JSON.stringify(work?.episodes?.map((e) => `${e.number}:${e.title.slice(0, 14)}`)));
+  check('A09', '综艺集标题按源站完整返回（长标题不被截断）', (work?.episodes || []).some((e) => e.title === '2026-10-10 第1期 上 正片 超长标题测试'), (work?.episodes || []).map((e) => e.title).join(' | '));
+
+  // 2) 线路完整性：4 条官方 + 5 条第三方（10 条中按地址去重 1 条、同 provider 不同地址追加 #2 保留），不再截成 3+3
+  const linesR = await call(linCookie, 'GET', '/api/watch/lines?token=tok-w-variety-3');
+  const lines = linesR.json?.lines || [];
+  const official = lines.filter((l) => l.official);
+  const alt = lines.filter((l) => !l.official);
+  const labels = lines.map((l) => l.label);
+  results.info.linesFull = { count: lines.length, official: official.length, alt: alt.length, labels };
+  check('A09', '线路返回全部条目：4 条官方 + 5 条第三方 = 9 条', linesR.status === 200 && lines.length === 9 && official.length === 4 && alt.length === 5, `count=${lines.length} official=${official.length} alt=${alt.length}`);
+  check('A09', '官方线路推荐项排第一（selected）且全部保留', lines[0]?.selected === true && lines[0]?.key === 'official:main' && official.some((l) => l.label === '官方线路 B') && official.some((l) => l.label === '官方重试线') && official.some((l) => l.label === '慢速线路（模拟卡顿）'), official.map((l) => `${l.key}=${l.label}`).join(' | '));
+  check('A09', '第三方 m3u8 线路全部保留（url_kind=unknown 但地址以 .m3u8 结尾也能识别）', alt.every((l) => l.kind === 'm3u8') && alt.some((l) => l.label === '备用线路 四'), alt.map((l) => `${l.key}:${l.kind}`).join(' | '));
+  check('A09', '重复地址按播放地址去重（同地址不同 provider 不重复出现）', !labels.includes('备用线路 重复地址') && new Set(lines.map((l) => l.key)).size === lines.length, labels.join(' | '));
+  check('A09', '同 provider 不同地址保留两条且 lineKey 唯一（追加 #2）', lines.some((l) => l.key === 'altone:m3u8#2' && l.label === '备用线路 一 · 备用域名'), lines.filter((l) => l.key.startsWith('altone')).map((l) => `${l.key}=${l.url.slice(-16)}`).join(' | '));
+
+  // 3) 按 episodeToken 精确选集（同号 1 有两条：第1期 上 正片 / 第1期 下 正片）
+  const s0 = await call(linCookie, 'POST', '/api/watch/control', { action: 'start', workId: 'w-variety', episode: 1, episodeToken: 'tok-w-variety-4', lineKey: 'official:main' });
+  const st0 = s0.json?.state;
+  check('A09', '起播指定 episodeToken：同号第 1 期里精确选中「第1期 下 正片」', s0.status === 200 && st0?.episodeToken === 'tok-w-variety-4' && st0?.episode === 1 && st0?.episodeTitle === '2026-10-10 第1期 下 正片' && st0?.playing === true && st0?.position === 0, JSON.stringify({ ep: st0?.episode, tok: st0?.episodeToken, title: st0?.episodeTitle }));
+
+  const s1 = await call(linCookie, 'POST', '/api/watch/control', { action: 'episode', episode: 1, episodeToken: 'tok-w-variety-3' });
+  const st1 = s1.json?.state;
+  check('A09', '切到同号另一条（第1期 上 超长标题）：按 token 切换成功、进度归零、rev+1', s1.status === 200 && st1?.episodeToken === 'tok-w-variety-3' && st1?.episodeTitle === '2026-10-10 第1期 上 正片 超长标题测试' && st1?.position === 0 && st1?.rev === st0.rev + 1, JSON.stringify({ tok: st1?.episodeToken, title: st1?.episodeTitle, rev: st1?.rev }));
+
+  await sleep(400);
+  const same = await call(linCookie, 'POST', '/api/watch/control', { action: 'episode', episode: 1, episodeToken: 'tok-w-variety-3' });
+  check('A09', '重复切同一 token → 幂等（rev 不变、不回到开头）', same.status === 200 && same.json?.state?.rev === st1.rev && same.json.state.position === 0, `rev=${same.json?.state?.rev} pos=${same.json?.state?.position}`);
+
+  const badTok = await call(linCookie, 'POST', '/api/watch/control', { action: 'episode', episode: 1, episodeToken: 'tok-does-not-exist' });
+  const afterBad = await serverState();
+  check('A09', '切到不存在的 episodeToken → 404 且不会错误落到同号第一条', badTok.status === 404 && afterBad.episodeToken === 'tok-w-variety-3' && afterBad.rev === st1.rev, `status=${badTok.status} tok=${afterBad.episodeToken} msg=${badTok.json?.error}`);
+  const badStart = await call(linCookie, 'POST', '/api/watch/control', { action: 'start', workId: 'w-variety', episode: 1, episodeToken: 'tok-does-not-exist' });
+  check('A09', '起播不存在的 episodeToken → 404 且不猜测', badStart.status === 404 && /这一集/.test(badStart.json?.error || ''), `status=${badStart.status} msg=${badStart.json?.error || ''}`);
+
+  // 4) 源站故障时的文案：说清发生了什么 + 怎么办（不再只有「源站接口返回 502」/「请求失败（502）」）
+  mock.state.failSearchStatus = 502;
+  const e502 = await call(linCookie, 'GET', '/api/watch/search?q=trigger502');
+  mock.state.failSearchStatus = 404;
+  const e404 = await call(linCookie, 'GET', '/api/watch/detail?id=trigger404');
+  mock.state.failSearchStatus = 0;
+  check('A09', '源站 5xx → 502 且文案说明「片源站暂时不稳定」并给出重试/换线路建议', e502.status === 502 && /片源站暂时不稳定（502）/.test(e502.json?.error || '') && /(重试|换一条线路)/.test(e502.json?.error || ''), `status=${e502.status} error=${e502.json?.error}`);
+  check('A09', '源站 404 → 404 且文案说明「没有这部片或这一集」并给出换片/刷新建议', e404.status === 404 && /（404）/.test(e404.json?.error || '') && /(换一部片|刷新片库)/.test(e404.json?.error || ''), `status=${e404.status} error=${e404.json?.error}`);
+});
+
 /* ============================== 浏览器前重置：清观看状态并重启服务（清空源站适配缓存） ============================== */
 clearWatchTables();
 mock.state.slowAMs = 0;
@@ -1176,6 +1231,136 @@ if (!fs.existsSync(EDGE)) {
       await sleep(1600);
       const p = await pairInfo();
       check('B16', '点击播放触发重播：两端从片头重新起播并同步（差 ≤ 0.8s）', p.state?.playing === true && p.lin.ct < 10 && !p.lin.ended && !p.chen.ended && p.absDiff <= 0.8, `林=${p.lin.ct}s 陈=${p.chen.ct}s 差=${p.diff}s 耗时=${nowMs() - t0}ms`);
+    });
+
+    /* ---------- B18 综艺选集 UI：同号多集不全部高亮 + 长标题展示 ---------- */
+    await group('B18', '综艺选集：同一期号多条视频不再同时点亮，按钮显示完整标题，线路全部列出', async () => {
+      await ensureExpand(linPage, '测试综艺');
+      const info = await ev(
+        linPage.session,
+        `(() => { const eps = [...document.querySelectorAll('#expand .eps .ep')]; const on = eps.filter((b) => b.classList.contains('on')); const r0 = eps[0] && eps[0].getBoundingClientRect(); const r2 = eps[2] && eps[2].getBoundingClientRect(); return { count: eps.length, wide: !!document.querySelector('#expand .eps.wide'), labels: eps.map((b) => b.innerText.trim()), titles: eps.map((b) => b.title), onCount: on.length, onLabel: on.map((b) => b.innerText.trim()), h0: Math.round(r0 ? r0.height : 0), w2: Math.round(r2 ? r2.width : 0), lineCount: document.querySelectorAll('#expand .srcs .src').length, srcLabels: [...document.querySelectorAll('#expand .srcs .src b')].map((b) => b.innerText.trim()), meta: (document.querySelector('#expand .ex-t .m') || {}).innerText || '' }; })()`,
+      );
+      results.info.varietyUi = info;
+      check('B18', '综艺选集展示全部 6 条且为宽按钮布局，按钮文字是完整集标题（不再只是单个数字）', info.count === 6 && info.wide && info.labels[2] === '2026-10-10 第1期 上 正片 超长标题测试' && info.labels.every((x) => x.length > 4), JSON.stringify({ count: info.count, wide: info.wide, labels: info.labels }));
+      check('B18', '默认只点亮 1 集（同号多集不再全部高亮）', info.onCount === 1, `on=${info.onCount} ${JSON.stringify(info.onLabel)}`);
+      check('B18', '长标题按钮完整可悬停查看（title 未截断）且为单行宽条', info.titles.some((t) => t.includes('超长标题测试')) && info.w2 >= 120 && info.h0 <= 40, `w2=${info.w2} h0=${info.h0} title=${info.titles[2]}`);
+      check('B18', '选源列表完整展示 9 条线路（4 官方 + 5 备用，均带名称）', info.lineCount === 9 && info.srcLabels.includes('官方线路 A') && info.srcLabels.includes('官方线路 B') && info.srcLabels.includes('慢速线路（模拟卡顿）') && info.srcLabels.some((x) => x.includes('备用线路 四')), `lineCount=${info.lineCount} src=${info.srcLabels.join('/')}`);
+
+      // 选中同号另一条（第1期 下 正片），确认只有它被高亮
+      await ev(linPage.session, `(() => { const b = [...document.querySelectorAll('#expand .eps .ep')].find((x) => x.innerText.trim() === '2026-10-10 第1期 下 正片'); if (!b) throw new Error('未找到 第1期 下 正片'); b.click(); })()`);
+      await waitFor(linPage.session, `(() => { const b = [...document.querySelectorAll('#expand .eps .ep')].find((x) => x.innerText.trim() === '2026-10-10 第1期 下 正片'); const on = [...document.querySelectorAll('#expand .eps .ep.on')]; return !!(b && b.classList.contains('on') && on.length === 1 && /第1期 下 正片/.test((document.querySelector('#expand .ex-act .btn-primary') || {}).innerText || '')); })()`, { timeout: 9000, label: '选中第1期 下 正片' });
+      const on2 = await ev(linPage.session, `[...document.querySelectorAll('#expand .eps .ep.on')].map((b) => b.innerText.trim())`);
+      check('B18', '点击同号另一条后仅该条高亮（on 仍为 1）', on2.length === 1 && on2[0] === '2026-10-10 第1期 下 正片', JSON.stringify(on2));
+      // 截图前把展开的选集卡片滚进视口，便于人工核对按钮文案/高亮/线路列表
+      await ev(linPage.session, `(() => { const el = document.querySelector('#expand'); if (el) el.scrollIntoView({ block: 'center' }); return true; })()`);
+      await sleep(400);
+      await shot(linPage.session, 'qa-06-variety-expand.png');
+      await ev(linPage.session, `(() => { window.scrollTo(0, 0); return true; })()`);
+
+      await clickSel(linPage.session, '#expand .ex-act .btn-primary');
+      await waitFor(linPage.session, `(() => { const v = document.querySelector('video.w-video'); return v.readyState >= 2 && !v.paused && v.currentTime > 0.15; })()`, { timeout: 12000, label: '林小溪起播综艺' });
+      await waitFor(chenPage.session, `(() => { const v = document.querySelector('video.w-video'); return v.readyState >= 2 && !v.paused && v.currentTime > 0.15; })()`, { timeout: 12000, label: '陈默跟上综艺' });
+      await sleep(1500);
+      const st = await serverState();
+      const [linTitle, chenTitle] = await Promise.all([
+        ev(linPage.session, `(document.querySelector('.p-title') || {}).innerText.replace(/\\s+/g, ' ')`),
+        ev(chenPage.session, `(document.querySelector('.p-title') || {}).innerText.replace(/\\s+/g, ' ')`),
+      ]);
+      const p = await pairInfo();
+      check('B18', '起播的是所选 token 对应的那一集（服务端 episodeToken=tok-w-variety-4，标题为第1期 下 正片）', st?.workId === 'w-variety' && st?.episodeToken === 'tok-w-variety-4' && st?.episodeTitle === '2026-10-10 第1期 下 正片' && st?.playing === true, JSON.stringify({ tok: st?.episodeToken, title: st?.episodeTitle }));
+      check('B18', '两端播放标题显示完整集名且同步（差 ≤ 0.8s）', /第1期 下 正片/.test(linTitle || '') && /第1期 下 正片/.test(chenTitle || '') && p.absDiff <= 0.8, `${linTitle} | ${chenTitle} 差=${p.diff}`);
+    });
+
+    /* ---------- B19 劣质线路卡顿看护：提示面板 + 自动换线 + 手动换线 ---------- */
+    await group('B19', '劣质线路卡顿：不显示误导偏差、约 6s 给换线面板、约 18s 自动换回官方线，面板可手动换线', async () => {
+      await ensureExpand(linPage, '测试综艺');
+      await ev(linPage.session, `(() => { const b = [...document.querySelectorAll('#expand .srcs .src')].find((x) => x.textContent.includes('慢速线路（模拟卡顿）')); if (!b) throw new Error('未找到慢速线路'); b.click(); return true; })()`);
+      await waitFor(linPage.session, `(() => { const b = document.querySelector('#expand .ex-act .btn-primary'); return !!(b && !b.disabled && /^换到/.test(b.innerText.trim()) && b.innerText.includes('慢速线路')); })()`, { timeout: 5000, label: '按钮变为换到慢速线路' });
+      const tSwitch = nowMs();
+      await clickSel(linPage.session, '#expand .ex-act .btn-primary');
+      await waitFor(linPage.session, `!!document.querySelector('.w-stall')`, { timeout: 9500, label: '林小溪出现卡顿面板' });
+      const panelAt = nowMs() - tSwitch;
+      const ui = await ev(linPage.session, `(() => { const s = document.querySelector('.w-stall'); const btn = [...document.querySelectorAll('.w-stall .w-error-act button')].map((b) => b.innerText.trim()); const chip = document.querySelector('.syncchip'); const align = document.querySelector('.alignbtn'); return { text: s ? s.innerText.replace(/\\s+/g, ' ') : '', btns: btn, chipHidden: !chip, alignHidden: !align }; })()`);
+      check('B19', '切到劣质线路后约 6s 出现「这条线路加载有点慢」面板（含换一条线路/再等等/重新加载）', panelAt >= 5500 && panelAt <= 9500 && /加载有点慢/.test(ui.text) && ui.btns.includes('换一条线路') && ui.btns.includes('再等等') && ui.btns.includes('重新加载'), `出现于 ${panelAt}ms；btns=${ui.btns.join('/')}`);
+      check('B19', '卡顿期间不显示误导性的偏差胶囊与「一键对齐」按钮', ui.chipHidden === true && ui.alignHidden === true, `chipHidden=${ui.chipHidden} alignHidden=${ui.alignHidden}`);
+      await waitFor(chenPage.session, `!!document.querySelector('.w-stall')`, { timeout: 4000, label: '陈默也出现卡顿面板' });
+      await shot(linPage.session, 'qa-07-stall-panel.png');
+
+      // 约 18s 自动换回推荐官方线并恢复
+      const tAuto = nowMs();
+      let autoAt = null;
+      let stAuto = null;
+      while (nowMs() - tAuto < 14000) {
+        const st = await serverState();
+        const [lv, cv] = await Promise.all([vid(linPage.session), vid(chenPage.session)]);
+        if (st && st.lineKey === 'official:main' && String(st.url || '').includes(MEDIA_FILE) && lv && cv && lv.readyState >= 2 && cv.readyState >= 2 && !lv.paused && !cv.paused && lv.ct > 0.15 && cv.ct > 0.1) {
+          autoAt = nowMs() - tAuto;
+          stAuto = st;
+          break;
+        }
+        await sleep(250);
+      }
+      const stallGone = await ev(linPage.session, `!document.querySelector('.w-stall') && !document.querySelector('.w-error')`);
+      await sleep(1700);
+      const p1 = await pairInfo();
+      results.info.stallAuto = { panelAt, autoAt, line: stAuto?.lineKey, pos: stAuto?.position, diff: p1.diff };
+      check('B19', '卡住约 18s 后自动换回推荐官方线（official:main）并恢复播放，面板消失', autoAt !== null && stAuto?.lineKey === 'official:main' && stallGone === true, `面板出现=${panelAt}ms 自动恢复于面板后 ${autoAt}ms line=${stAuto?.lineKey} pos=${stAuto?.position}`);
+      check('B19', '自动换线后两端同步播放（差 ≤ 0.9s）', !p1.lin.paused && !p1.chen.paused && p1.absDiff <= 0.9, `林=${p1.lin.ct}s 陈=${p1.chen.ct}s 差=${p1.diff}s`);
+
+      // 第二轮：手动点「换一条线路」（该集已用过自动换线，这次只验证手动按钮）
+      await ensureExpand(linPage, '测试综艺');
+      await ev(linPage.session, `(() => { const b = [...document.querySelectorAll('#expand .srcs .src')].find((x) => x.textContent.includes('慢速线路（模拟卡顿）')); if (!b) throw new Error('未找到慢速线路'); b.click(); return true; })()`);
+      await waitFor(linPage.session, `(() => { const b = document.querySelector('#expand .ex-act .btn-primary'); return !!(b && !b.disabled && /^换到/.test(b.innerText.trim())); })()`, { timeout: 5000, label: '再次选中慢速线路' });
+      await clickSel(linPage.session, '#expand .ex-act .btn-primary');
+      await waitFor(linPage.session, `!!document.querySelector('.w-stall')`, { timeout: 9500, label: '再次出现卡顿面板' });
+      await ev(linPage.session, `(() => { const b = [...document.querySelectorAll('.w-stall .w-error-act button')].find((x) => x.innerText.includes('换一条线路')); if (!b) throw new Error('未找到换一条线路按钮'); b.click(); return true; })()`);
+      let manualAt = null;
+      const tM = nowMs();
+      while (nowMs() - tM < 8000) {
+        const st = await serverState();
+        const [lv, cv] = await Promise.all([vid(linPage.session), vid(chenPage.session)]);
+        if (st?.lineKey === 'official:main' && lv && cv && lv.readyState >= 2 && cv.readyState >= 2 && !lv.paused && !cv.paused && lv.ct > 0.1 && cv.ct > 0.1) {
+          manualAt = nowMs() - tM;
+          break;
+        }
+        await sleep(250);
+      }
+      const toastTxt = await ev(linPage.session, `(document.querySelector('#snack') || {}).innerText || ''`);
+      results.info.stallManual = { manualAt, toast: toastTxt.trim() };
+      check('B19', '点击「换一条线路」后 8s 内切回官方线并恢复两端播放（提示已换到）', manualAt !== null && /已换到/.test(toastTxt), `耗时=${manualAt}ms toast=${toastTxt.trim()}`);
+    });
+
+    /* ---------- B20 全屏弹幕输入 ---------- */
+    await group('B20', '全屏模式：底部紧凑弹幕输入框可发送（两端可见、不影响播放），退出全屏后移除', async () => {
+      const fsOk = await ev(linPage.session, `(async () => { const el = document.querySelector('.stage'); if (document.fullscreenElement !== el) await el.requestFullscreen(); await new Promise((r) => setTimeout(r, 350)); return document.fullscreenElement === el; })()`);
+      await waitFor(linPage.session, `!!document.querySelector('.stage .fs-chat')`, { timeout: 4000, label: '全屏弹幕输入框出现' });
+      const box = await ev(
+        linPage.session,
+        `(() => { const f = document.querySelector('.fs-chat'); const r = f.getBoundingClientRect(); const stage = document.querySelector('.stage').getBoundingClientRect(); const inp = f.querySelector('input'); const btn = f.querySelector('button'); const cs = getComputedStyle(f); return { w: Math.round(r.width), h: Math.round(r.height), l: Math.round(r.left), r: Math.round(r.right), t: Math.round(r.top), b: Math.round(r.bottom), vw: innerWidth, vh: innerHeight, stageB: Math.round(stage.bottom), opacity: +cs.opacity, placeholder: inp.placeholder, btn: btn.innerText.trim(), within: r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight }; })()`,
+      );
+      results.info.fsChat = { fsOk, box };
+      check('B20', '进入全屏后舞台底部出现紧凑弹幕输入框（宽 ≤ 360、高 ≤ 44、默认半透明不抢画面）', fsOk === true && box.w <= 360 && box.h <= 44 && box.opacity <= 0.6 && box.within === true && box.btn === '发送', JSON.stringify(box));
+      check('B20', '输入框落在全屏画面内并位于底部控制栏上方', box.b <= box.vh && box.b <= box.stageB, `bottom=${box.b} stageBottom=${box.stageB} vh=${box.vh}`);
+      await shot(linPage.session, 'qa-08-fullscreen-chat.png');
+
+      await ev(linPage.session, `(() => { const i = document.querySelector('.fs-chat input'); i.focus(); return true; })()`);
+      await sleep(320);
+      const focusOpacity = await ev(linPage.session, `+getComputedStyle(document.querySelector('.fs-chat')).opacity`);
+      check('B20', '聚焦输入框后变清晰（opacity ≥ 0.9）', focusOpacity >= 0.9, `opacity=${focusOpacity}`);
+
+      const msg = '全屏弹幕测试消息';
+      await setInput(linPage.session, '.fs-chat input', msg);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r', unmodifiedText: '\r' }, linPage.session);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, linPage.session);
+      await waitFor(chenPage.session, `[...document.querySelectorAll('.msgs .ln')].some((e) => e.innerText.includes(${JSON.stringify(msg)}))`, { timeout: 7000, label: '陈默收到全屏发送的弹幕' });
+      const after = await ev(linPage.session, `(() => { const f = document.querySelector('.fs-chat'); const v = document.querySelector('video.w-video'); return { cleared: f ? f.querySelector('input').value : 'closed', stillFs: document.fullscreenElement === document.querySelector('.stage'), playing: v ? !v.paused : false, danmu: document.querySelectorAll('.danmu-layer .danmu').length, chat: (document.querySelector('.msgs') || {}).innerText.includes(${JSON.stringify(msg)}) }; })()`);
+      check('B20', '全屏内回车发送成功：输入框清空、两端都收到消息、保持全屏且视频继续播放', after.cleared === '' && after.chat === true && after.playing === true && after.stillFs === true, JSON.stringify(after));
+      check('B20', '发送后弹幕层有飞过的弹幕', after.danmu >= 1, `danmu=${after.danmu}`);
+
+      await ev(linPage.session, `document.exitFullscreen()`);
+      await waitFor(linPage.session, `!document.fullscreenElement && !document.querySelector('.fs-chat')`, { timeout: 4000, label: '退出全屏后输入框移除' });
+      check('B20', '退出全屏后全屏输入框自动移除（聊天栏输入框仍在）', await ev(linPage.session, `!!document.querySelector('.chat-f input')`), 'ok');
+      await sleep(500);
     });
 
     /* ---------- B17 返回书房与外层 UI / 页面健康度 ---------- */

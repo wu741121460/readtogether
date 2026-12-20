@@ -142,7 +142,13 @@ function mediaKeyOf(s: WatchState | null): string {
 }
 
 function errText(err: unknown, fallback: string): string {
-  return (err as { message?: string })?.message || fallback;
+  const e = err as { message?: string; status?: number } | null;
+  const msg = String(e?.message || '').trim();
+  if (msg) return msg;
+  // 没有具体信息时按状态码给出「发生了什么 + 怎么办」
+  if (e?.status === 502) return '片源站暂时不稳定（502），请等几秒后重试，或换一条线路';
+  if (e?.status === 504) return '片源站响应超时（504），请稍后重试，或换一条线路';
+  return fallback;
 }
 
 function metaLine(w: { year?: number | null; kind?: string; remarks?: string; episodes?: number }): string {
@@ -236,6 +242,15 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  // 劣质线路卡顿看护：记录进度最后一次推进 / 媒体开始加载的时刻，持续无进展时提示换线或自动回退
+  const lastProgressAtRef = useRef(Date.now());
+  const lastCtRef = useRef(0);
+  const loadStartRef = useRef(Date.now());
+  const stallSinceRef = useRef(0); // 开始无进展/未就绪的时刻；0 表示正常
+  const stallSnoozeUntilRef = useRef(0); // 用户点「再等等」后的静默期（期间不提示、不自动换线）
+  const autoFallbackEpRef = useRef(''); // 已为哪一集自动换过线路（每集最多自动换一次，避免来回跳）
+  const switchBusyRef = useRef(false);
+  const switchFallbackRef = useRef<(manual: boolean) => void>(() => {});
 
   const [tCur, setTcur] = useState(0);
   const [dur, setDur] = useState(0);
@@ -244,7 +259,10 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const [drift, setDrift] = useState<number | null>(null);
   const [mediaLoading, setMediaLoading] = useState(false);
   const [buffering, setBuffering] = useState(false);
+  const [stallMs, setStallMs] = useState(0); // 持续卡住的毫秒数（≥6000 显示换线路面板）
   const [mediaError, setMediaError] = useState('');
+  const mediaErrorRef = useRef('');
+  mediaErrorRef.current = mediaError;
   const [ended, setEnded] = useState(false);
   const [muted, setMuted] = useState(false);
   const [mutedByPolicy, setMutedByPolicy] = useState(false);
@@ -305,6 +323,10 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       const already = readyKeyRef.current === key;
       readyKeyRef.current = key;
       resetPlaybackRate();
+      lastProgressAtRef.current = Date.now();
+      lastCtRef.current = Number.isFinite(v.currentTime) ? v.currentTime : 0;
+      stallSinceRef.current = 0;
+      setStallMs(0);
       // 首次就绪（或首次就绪时还不可 seek，例如 hls.js 要等首个分片缓冲完成）时对齐一次；
       // 之后不再在事件里反复对齐，偏差交给 500ms 巡检（变速追赶 / 硬对齐）处理，避免与拖动 / 缓冲互相拉扯
       const seekable = v.readyState >= 1;
@@ -341,6 +363,8 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     }
     setMediaLoading(false);
     setMediaError(failMsg);
+    stallSinceRef.current = 0;
+    setStallMs(0);
   }, []);
 
   const destroyHls = useCallback(() => {
@@ -371,6 +395,12 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       setDrift(null);
       setBuf(0);
       applyingUntilRef.current = Date.now() + 3500;
+      loadStartRef.current = Date.now();
+      lastProgressAtRef.current = Date.now();
+      lastCtRef.current = 0;
+      stallSinceRef.current = 0;
+      stallSnoozeUntilRef.current = 0;
+      setStallMs(0);
       const isHls = s.lineKind === 'm3u8';
       if (isHls) {
         // 优先用 hls.js（MSE）：Chromium 系浏览器（含 Edge）虽然 canPlayType 宣称支持 HLS，但原生播放并不可靠
@@ -486,6 +516,8 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
           setDur(0);
           setTcur(0);
           setBuf(0);
+          stallSinceRef.current = 0;
+          setStallMs(0);
         }
         return;
       }
@@ -507,6 +539,51 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     },
     [applyServer],
   );
+
+  /**
+   * 卡顿换线：两端拿到同一份线路表，会选到同一条目标线路
+   * （推荐线 → 其它官方线 → 若当前是第三方线则回官方线 → 其它任意线）。
+   * manual=true 表示用户点「换一条线路」，false 表示卡顿超时自动回退。
+   */
+  const switchToFallbackLine = useCallback(
+    async (manual: boolean) => {
+      const s = watchRef.current;
+      if (!s || switchBusyRef.current) return;
+      switchBusyRef.current = true;
+      try {
+        const r = await api<{ lines: WatchLine[] }>(`/api/watch/lines?token=${encodeURIComponent(s.episodeToken)}`);
+        const lines = (r.lines || []).filter((l) => l && l.key);
+        const cur = lines.find((l) => l.key === s.lineKey) || null;
+        const pick =
+          lines.find((l) => l.selected && l.key !== s.lineKey) ||
+          lines.find((l) => l.official && l.key !== s.lineKey) ||
+          (cur && !cur.official ? lines.find((l) => l.official) : null) ||
+          lines.find((l) => l.key !== s.lineKey) ||
+          null;
+        if (!pick) {
+          if (manual) toast('没有其它线路可换了，请稍后再试');
+          return;
+        }
+        const pos = expectedOf(s);
+        const st = await control({ action: 'line', lineKey: pick.key, position: pos });
+        if (!st) return;
+        const name = st.lineLabel || pick.label || '新线路';
+        if (st.lineKey !== pick.key) {
+          toast(`这条线路不可用，已回退到 ${name} · 两端同步`);
+        } else {
+          toast(manual ? `已换到 ${name} · 两端同步` : `当前线路加载缓慢，已自动换到 ${name} · 两端同步`);
+        }
+      } catch (err) {
+        if (manual) toast(errText(err, '换线路没有成功，请稍后再试'));
+      } finally {
+        switchBusyRef.current = false;
+      }
+    },
+    [control, expectedOf, toast],
+  );
+  switchFallbackRef.current = (manual: boolean) => {
+    void switchToFallbackLine(manual);
+  };
 
   // 首屏：拉取当前观看状态（有人已经在放，进来就能直接看）
   useEffect(() => {
@@ -536,7 +613,9 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     };
   }, [destroyHls]);
 
-  // 同步巡检（每 500ms）：
+  // 同步巡检（每 500ms）+ 卡顿看护：
+  // - 媒体未就绪或进度停滞：不做任何偏差纠正（避免把缓冲中的画面越拉越远），并累计停滞时长；
+  //   ≥6s 显示「加载缓慢」面板（换线路 / 再等等 / 重新加载），≥18s 自动换到推荐/官方线路（每集最多一次）；
   // - 偏差 ≤ 0.18s：视为已对齐；
   // - 偏差 0.18~0.85s：最多 ±12% 的轻微变速追赶（不跳画面、保持音高），追到 ≤ 0.08s 才恢复 1.0 倍速；
   // - 偏差 > 0.85s 连续两次命中：直接 seek 对齐（同时给出轻提示）；
@@ -547,7 +626,25 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     const tick = () => {
       const v = videoRef.current;
       const s = watchRef.current;
-      if (!v || !s || mediaKeyRef.current === '' || readyKeyRef.current !== mediaKeyRef.current) return;
+      if (!v || !s || mediaKeyRef.current === '') return;
+      const now = Date.now();
+      const ready = readyKeyRef.current === mediaKeyRef.current;
+
+      if (!ready) {
+        // 首次接通 / 换线重载还没就绪：看护加载耗时，避免一直停在「正在接通片源…」
+        if (s.playing && !mediaErrorRef.current) {
+          if (!stallSinceRef.current) stallSinceRef.current = loadStartRef.current || now;
+          const ms = now - stallSinceRef.current;
+          const snoozed = now < stallSnoozeUntilRef.current;
+          setStallMs(snoozed ? 0 : ms);
+          if (ms >= 18000 && !snoozed && autoFallbackEpRef.current !== s.episodeToken) {
+            autoFallbackEpRef.current = s.episodeToken;
+            switchFallbackRef.current(false);
+          }
+        }
+        return;
+      }
+
       const exp = expectedOf(s);
       const d = v.currentTime - exp;
       setDrift(d);
@@ -560,41 +657,74 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
           } catch {}
         }
       }
+
+      // 进度是否真的在推进（正常 1x 播放每 500ms 前进约 0.5s；0.88x 变速也 >0.4s）
+      const playingNow = s.playing && !v.paused && !v.ended;
+      const advancing = playingNow && Math.abs(v.currentTime - lastCtRef.current) > 0.02;
+      if (advancing) {
+        lastCtRef.current = v.currentTime;
+        lastProgressAtRef.current = now;
+        if (stallSinceRef.current) {
+          stallSinceRef.current = 0;
+          setStallMs(0);
+        }
+      }
+
       if (s.playing) {
-        if (!v.paused && !v.ended) {
-          const ad = Math.abs(d);
-          if (ad > DRIFT_HARD) {
-            driftStrikesRef.current += 1;
-            if (driftStrikesRef.current >= DRIFT_STRIKES) {
-              driftStrikesRef.current = 0;
-              applyingUntilRef.current = Date.now() + 900;
-              resetPlaybackRate();
-              try {
-                v.currentTime = exp;
-              } catch {}
-              const now = Date.now();
-              if (now - lastAutoToastRef.current > 4000) {
-                lastAutoToastRef.current = now;
-                toast('进度偏差已自动对齐');
-              }
-            } else {
-              resetPlaybackRate();
-            }
-          } else if (ad > DRIFT_SOFT_ON || (softSyncRef.current && ad > DRIFT_SOFT_OFF)) {
-            driftStrikesRef.current = 0;
-            softSyncRef.current = true;
-            const adjust = Math.max(-RATE_MAX, Math.min(RATE_MAX, -d * 0.3));
-            setPlaybackRate(1 + adjust);
-          } else {
+        if (playingNow) {
+          if (!advancing && !stallSinceRef.current) stallSinceRef.current = now - 500;
+          if (stallSinceRef.current) {
+            // 缓冲 / 卡顿中：不做偏差纠正，进入看护
+            const ms = now - stallSinceRef.current;
+            const snoozed = now < stallSnoozeUntilRef.current;
+            setStallMs(snoozed ? 0 : ms);
             driftStrikesRef.current = 0;
             resetPlaybackRate();
+            if (ms >= 18000 && !snoozed && autoFallbackEpRef.current !== s.episodeToken) {
+              autoFallbackEpRef.current = s.episodeToken;
+              switchFallbackRef.current(false);
+            }
+          } else {
+            const ad = Math.abs(d);
+            if (ad > DRIFT_HARD) {
+              driftStrikesRef.current += 1;
+              if (driftStrikesRef.current >= DRIFT_STRIKES) {
+                driftStrikesRef.current = 0;
+                applyingUntilRef.current = Date.now() + 900;
+                resetPlaybackRate();
+                try {
+                  v.currentTime = exp;
+                } catch {}
+                if (now - lastAutoToastRef.current > 4000) {
+                  lastAutoToastRef.current = now;
+                  toast('进度偏差已自动对齐');
+                }
+              } else {
+                resetPlaybackRate();
+              }
+            } else if (ad > DRIFT_SOFT_ON || (softSyncRef.current && ad > DRIFT_SOFT_OFF)) {
+              driftStrikesRef.current = 0;
+              softSyncRef.current = true;
+              const adjust = Math.max(-RATE_MAX, Math.min(RATE_MAX, -d * 0.3));
+              setPlaybackRate(1 + adjust);
+            } else {
+              driftStrikesRef.current = 0;
+              resetPlaybackRate();
+            }
           }
-        }
-        if (v.paused && !v.ended && Date.now() > applyingUntilRef.current + 300) {
+        } else if (v.paused && !v.ended && now > applyingUntilRef.current + 300) {
+          // 远端在播但本地意外停住（例如浏览器暂停了媒体）：补播，这段时间不算线路卡顿
+          stallSinceRef.current = 0;
+          setStallMs(0);
           tryPlay();
+        } else if (v.ended) {
+          setBuffering(false);
         }
-        if (v.ended) setBuffering(false);
       } else {
+        if (stallSinceRef.current) {
+          stallSinceRef.current = 0;
+          setStallMs(0);
+        }
         driftStrikesRef.current = 0;
         resetPlaybackRate();
       }
@@ -710,6 +840,12 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   };
   const onVideoPlaying = () => {
     setBuffering(false);
+    // 真正播起来了：清掉卡顿看护计时
+    const vv = videoRef.current;
+    lastProgressAtRef.current = Date.now();
+    lastCtRef.current = vv && Number.isFinite(vv.currentTime) ? vv.currentTime : 0;
+    stallSinceRef.current = 0;
+    setStallMs(0);
     // 本次媒体已真正播起来：清掉「本集本线路已用掉自动重试」的标记，之后若地址再次失效仍可自动重试一次
     const s = watchRef.current;
     if (s) retriedRef.current.delete(stableKeyOf(s));
@@ -906,7 +1042,11 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     };
   }, [watchWorkId, fetchDetail]);
   const nextEpisode = useMemo(() => {
-    if (!watch) return null;
+    if (!watch || !curEpisodes.length) return null;
+    // 按集标识定位当前集在列表中的位置，下一集即列表里的下一条
+    // （综艺同一期号有多条视频，按 number 比较会跳过同号或选错）
+    const idx = curEpisodes.findIndex((e) => e.token === watch.episodeToken);
+    if (idx >= 0) return curEpisodes[idx + 1] || null;
     return curEpisodes.find((e) => e.number > watch.episode) || null;
   }, [curEpisodes, watch]);
   const [switching, setSwitching] = useState(false);
@@ -922,11 +1062,11 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     switchRef.current = true;
     setSwitching(true);
     toast(`正在切到 ${nextEpisode.title}…`);
-    control({ action: 'episode', episode: nextEpisode.number })
+    control({ action: 'episode', episode: nextEpisode.number, episodeToken: nextEpisode.token })
       .then((st) => {
         if (st) toast(`已切到 ${st.episodeTitle || nextEpisode.title} · 两端同步`);
       })
-      .catch((err) => toast(errText(err, '切集失败，请稍后再试')))
+      .catch((err) => toast(errText(err, '切集没有成功，请稍后再试')))
       .finally(() => {
         switchRef.current = false;
         setSwitching(false);
@@ -995,6 +1135,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     lines: WatchLine[];
     linesLoading: boolean;
     episode: number;
+    episodeToken: string;
     lineKey: string;
   } | null>(null);
 
@@ -1019,11 +1160,12 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     const cur = watchRef.current;
     const sameWork = !!cur && cur.workId === work.id;
     const ep = sameWork && cur ? cur.episode : 1;
-    setExp({ loading: true, error: '', work: null, lines: [], linesLoading: true, episode: ep, lineKey: sameWork && cur ? cur.lineKey : '' });
+    const epTok = sameWork && cur ? cur.episodeToken : '';
+    setExp({ loading: true, error: '', work: null, lines: [], linesLoading: true, episode: ep, episodeToken: epTok, lineKey: sameWork && cur ? cur.lineKey : '' });
     try {
       const d = await fetchDetail(work.id);
       if (selIdRef.current !== work.id) return;
-      const epObj = d.episodes.find((e) => e.number === ep) || d.episodes[0];
+      const epObj = (epTok && d.episodes.find((e) => e.token === epTok)) || d.episodes.find((e) => e.number === ep) || d.episodes[0];
       let lines: WatchLine[] = [];
       try {
         const r = await api<{ lines: WatchLine[] }>(`/api/watch/lines?token=${encodeURIComponent(epObj.token)}`);
@@ -1039,6 +1181,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
               loading: false,
               work: d,
               episode: epObj.number,
+              episodeToken: epObj.token,
               lines,
               linesLoading: false,
               lineKey: pickDefaultLine(lines, prev.lineKey),
@@ -1053,33 +1196,30 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     }
   };
 
-  const pickEpisode = async (n: number) => {
+  const pickEpisode = async (epObj: WatchEpisode) => {
     const workId = selIdRef.current;
     const curWork = exp?.work;
-    if (!curWork || !workId) return;
-    const epObj = curWork.episodes.find((e) => e.number === n);
-    if (!epObj) return;
+    if (!curWork || !workId || !epObj?.token) return;
     const prevLine = exp.lineKey;
-    setExp((prev) => (prev ? { ...prev, episode: n, linesLoading: true, error: '' } : prev));
+    setExp((prev) => (prev ? { ...prev, episode: epObj.number, episodeToken: epObj.token, linesLoading: true, error: '' } : prev));
     try {
       const r = await api<{ lines: WatchLine[] }>(`/api/watch/lines?token=${encodeURIComponent(epObj.token)}`);
       if (selIdRef.current !== workId) return;
       const lines = r.lines || [];
-      setExp((prev) =>
-        prev
-          ? {
-              ...prev,
-              episode: n,
-              lines,
-              linesLoading: false,
-              lineKey: pickDefaultLine(lines, prevLine),
-              error: lines.length ? '' : '没有取到可用线路，请稍后再试',
-            }
-          : prev,
-      );
+      setExp((prev) => {
+        // 用户可能连续点了另一集：迟到的旧响应不能覆盖新选中的集
+        if (!prev || prev.episodeToken !== epObj.token) return prev;
+        return {
+          ...prev,
+          lines,
+          linesLoading: false,
+          lineKey: pickDefaultLine(lines, prevLine),
+          error: lines.length ? '' : '没有取到可用线路，请稍后再试',
+        };
+      });
     } catch (err) {
       if (selIdRef.current === workId) {
-        setExp((prev) => (prev ? { ...prev, linesLoading: false, error: errText(err, '线路读取失败') } : prev));
+        setExp((prev) => (prev && prev.episodeToken === epObj.token ? { ...prev, linesLoading: false, error: errText(err, '线路读取失败') } : prev));
       }
     }
   };
@@ -1088,17 +1228,16 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     setExp((prev) => (prev ? { ...prev, lineKey: key } : prev));
   };
 
-  const epLabelOf = (d: WatchDetail, n: number): string => {
-    const ep = d.episodes.find((e) => e.number === n);
-    if (!ep) return `第 ${n} 集`;
-    if (d.episodes.length === 1 && (d.kind === 'movie' || !n)) return ep.title || '正片';
-    return ep.title || `第 ${n} 集`;
+  const epLabelOf = (d: WatchDetail, token: string): string => {
+    const ep = token ? d.episodes.find((e) => e.token === token) : undefined;
+    if (!ep) return '当前这一集';
+    if (d.episodes.length === 1 && (d.kind === 'movie' || !ep.number)) return ep.title || '正片';
+    return ep.title || `第 ${ep.number} 集`;
   };
 
   const goState = (): { label: string; disabled: boolean } => {
-    if (!exp || !exp.work || !selId) return { label: '正在读取选集…', disabled: true };
-    const epN = exp.episode;
-    const epLabel = epLabelOf(exp.work, epN);
+    if (!exp || !exp.work || !selId || !exp.episodeToken) return { label: '正在读取选集…', disabled: true };
+    const epLabel = epLabelOf(exp.work, exp.episodeToken);
     const line = exp.lines.find((l) => l.key === exp.lineKey) || null;
     const lineName = line ? line.label : '';
     const cur = watch;
@@ -1106,12 +1245,13 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     if (!cur) {
       return { label: `▶ 开始播放 · ${epLabel}${lineName ? ` · ${lineName}` : ''}`, disabled: !line };
     }
-    const same = cur.workId === selId && cur.episode === epN && cur.lineKey === exp.lineKey;
+    // 用 episodeToken 判断是否同一集（综艺同一期号会有多条视频）
+    const same = cur.workId === selId && cur.episodeToken === exp.episodeToken && cur.lineKey === exp.lineKey;
     if (same) {
       if (cur.playing) return { label: '✓ 正在播放中', disabled: true };
       return { label: `▶ 继续播放 · ${epLabel}`, disabled: false };
     }
-    if (cur.workId === selId && cur.episode === epN) {
+    if (cur.workId === selId && cur.episodeToken === exp.episodeToken) {
       return { label: `换到 ${lineName || '所选线路'}（两端同步）`, disabled: !line };
     }
     if (cur.workId === selId) {
@@ -1121,9 +1261,9 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   };
 
   const doStart = async () => {
-    if (!exp || !exp.work || !selId) return;
+    if (!exp || !exp.work || !selId || !exp.episodeToken) return;
     const cur = watchRef.current;
-    const same = !!cur && cur.workId === selId && cur.episode === exp.episode && cur.lineKey === exp.lineKey;
+    const same = !!cur && cur.workId === selId && cur.episodeToken === exp.episodeToken && cur.lineKey === exp.lineKey;
     try {
       if (same) {
         if (cur && cur.playing) return;
@@ -1138,8 +1278,8 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
         toast('继续播放 · 两端同步');
         return;
       }
-      const epLabel = epLabelOf(exp.work, exp.episode);
-      if (cur && cur.workId === selId && cur.episode === exp.episode) {
+      const epLabel = epLabelOf(exp.work, exp.episodeToken);
+      if (cur && cur.workId === selId && cur.episodeToken === exp.episodeToken) {
         // 同一集只换线路：保留当前进度，不从头开始（上报本端当前播放点，服务端校验合理性后采用）
         const v = videoRef.current;
         const expPos = expectedOf(cur);
@@ -1152,15 +1292,15 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
         return;
       }
       if (cur && cur.workId === selId) {
-        // 带上展开栏里选好的线路，避免「按钮写着新线路、实际沿用旧线路」
-        await control({ action: 'episode', episode: exp.episode, lineKey: exp.lineKey });
+        // 带上展开栏里选好的线路与集标识，避免「按钮写着新线路/新一集、实际沿用旧线路/同号第一集」
+        await control({ action: 'episode', episode: exp.episode, episodeToken: exp.episodeToken, lineKey: exp.lineKey });
         toast(`已切到 ${epLabel} · 两端同步起播`);
         return;
       }
-      await control({ action: 'start', workId: selId, episode: exp.episode, lineKey: exp.lineKey });
+      await control({ action: 'start', workId: selId, episode: exp.episode, episodeToken: exp.episodeToken, lineKey: exp.lineKey });
       toast(`开始播放《${exp.work.title}》· 另一端会自动跟上`);
     } catch (err) {
-      toast(errText(err, '起播失败，请换一条线路试试'));
+      toast(errText(err, '起播没有成功，请换一条线路试试'));
     }
   };
 
@@ -1346,7 +1486,20 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const pct = dur > 0 ? Math.max(0, Math.min(1, shownPos / dur)) : 0;
   const bufPct = Math.max(0, Math.min(1, buf || 0));
   const absDrift = drift === null ? 0 : Math.abs(drift);
-  const chipState: 'ok' | 'warn' | 'paused' | 'hidden' = !watch ? 'hidden' : !watch.playing ? 'paused' : drift === null ? 'ok' : absDrift > 0.7 ? 'warn' : 'ok';
+  const stallSlow = stallMs >= 6000;
+  const inStall = stallSinceRef.current > 0;
+  // 缓冲/卡顿/加载/出错时不显示偏差胶囊：此时偏差不是「没对齐」，而是画面停住了，显示「我慢了」只会误导
+  const chipState: 'ok' | 'warn' | 'paused' | 'hidden' = !watch
+    ? 'hidden'
+    : mediaLoading || inStall || stallMs > 0 || buffering || !!mediaError
+      ? 'hidden'
+      : !watch.playing
+        ? 'paused'
+        : drift === null
+          ? 'ok'
+          : absDrift > 0.7
+            ? 'warn'
+            : 'ok';
   // 服务端记录停在结尾附近即视为「已播完」：对端播放器本地 video 不会触发 ended，仍需与播完端保持一致文案
   const atEnd = !!watch && !watch.playing && dur > 0 && watch.position >= dur - 0.6;
   const chipText = !watch
@@ -1377,6 +1530,11 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     const base = (work || items.find((w) => w.id === selId)) as WatchWork | undefined;
     if (!base) return null;
     const poster = work?.poster || base.poster || '';
+    const epList = work?.episodes || [];
+    // 综艺每期常带多条视频（同一集号重复），或其它片源出现重号时：
+    // 按钮改为展示完整标题（宽按钮，超长省略 + 悬停看全），不能只显示一个数字
+    const dupNumbers = new Set(epList.map((e) => e.number)).size < epList.length;
+    const wideEps = work?.kind === 'variety' || dupNumbers;
     return (
       <div className="expand" id="expand">
         <div className="ex-head">
@@ -1404,24 +1562,30 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
           <>
             <div className="ex-row">
               <div className="lab">选集</div>
-              <div className="eps">
-                {work.episodes.slice(0, 60).map((ep) => (
-                  <button
-                    key={ep.number}
-                    type="button"
-                    className={`ep${exp.episode === ep.number ? ' on' : ''}${watch?.workId === selId && watch.episode === ep.number ? ' cur' : ''}`}
-                    title={ep.title}
-                    onClick={() => pickEpisode(ep.number)}
-                  >
-                    {work.episodes.length === 1 && work.kind === 'movie' ? '正片' : ep.number}
-                  </button>
-                ))}
-                {work.episodes.length > 60 ? <span className="eps-note">共 {work.episodes.length} 集，此处列前 60 集</span> : null}
+              <div className={`eps${wideEps ? ' wide' : ''}`} role="group" aria-label="选集">
+                {work.episodes.map((ep) => {
+                  // 以集标识 token 判断选中/正在看：综艺同号多集时不会把同号的所有期都点亮
+                  const isOn = exp.episodeToken === ep.token;
+                  const isCur = watch?.workId === selId && watch.episodeToken === ep.token;
+                  const label = wideEps ? ep.title || `第 ${ep.number} 集` : work.episodes.length === 1 && work.kind === 'movie' ? '正片' : ep.number;
+                  return (
+                    <button
+                      key={ep.token}
+                      type="button"
+                      className={`ep${wideEps ? ' wide' : ''}${isOn ? ' on' : ''}${isCur ? ' cur' : ''}`}
+                      title={`${ep.title}${isCur ? '（正在看）' : ''}`}
+                      aria-pressed={isOn}
+                      onClick={() => pickEpisode(ep)}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
             <div className="ex-row">
               <div className="lab">选源</div>
-              <div className="srcs">
+              <div className="srcs" role="group" aria-label="播放线路">
                 {exp.linesLoading ? (
                   <div className="ex-state">正在读取线路…</div>
                 ) : exp.lines.length === 0 ? (
@@ -1432,15 +1596,16 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
                       key={l.key}
                       type="button"
                       className={`src${exp.lineKey === l.key ? ' on' : ''}`}
+                      title={`${l.label} · ${l.kind === 'm3u8' ? '第三方 m3u8 直连' : '官方线路 MP4'}`}
                       onClick={() => pickLine(l.key)}
                     >
                       <span className="radio" />
                       <span className="sname">
                         <b>{l.label}</b>
-                        <span className="sd">{l.kind === 'm3u8' ? 'm3u8 直连 · 第三方备用线路' : `官方线路 · ${l.quality || '高清'} · MP4`}</span>
+                        <span className="sd">{l.kind === 'm3u8' ? '第三方备用线路 · m3u8 直连' : `官方线路 · ${l.quality || '高清'} · MP4`}</span>
                       </span>
                       <span className="st">
-                        {l.selected || l.official ? <span className="badge ok">推荐</span> : <span className="badge mut">备用</span>}
+                        {l.selected ? <span className="badge ok">推荐</span> : l.official ? <span className="badge ok">官方</span> : <span className="badge mut">备用</span>}
                       </span>
                     </button>
                   ))
@@ -1453,7 +1618,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
                 {exp.error && !exp.linesLoading
                   ? exp.error
                   : exp.lines.length
-                    ? `已选：${epLabelOf(work, exp.episode)} · ${exp.lines.find((l) => l.key === exp.lineKey)?.label || ''}`
+                    ? `已选：${epLabelOf(work, exp.episodeToken)} · ${exp.lines.find((l) => l.key === exp.lineKey)?.label || ''}（共 ${exp.lines.length} 条线路）`
                     : '选好集数与线路后，这块屏幕会对书房里的两个人同时起播'}
               </div>
             </div>
@@ -1534,12 +1699,34 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
               </div>
             ) : null}
 
-            {watch && mediaLoading && !mediaError ? (
+            {watch && mediaLoading && !mediaError && !stallSlow ? (
               <div className="w-loading"><span className="spin" />正在接通片源…</div>
             ) : null}
 
-            {watch && !mediaLoading && !mediaError && buffering ? (
-              <div className="w-loading small"><span className="spin" />缓冲中…</div>
+            {watch && !mediaLoading && !mediaError && !stallSlow && (buffering || inStall) ? (
+              <div className="w-loading small"><span className="spin" />{inStall ? '线路较慢，缓冲中…' : '缓冲中…'}</div>
+            ) : null}
+
+            {watch && !mediaError && stallSlow ? (
+              <div className="w-stall" role="status">
+                <b>这条线路加载有点慢</b>
+                <span>可能线路信号不稳定，已经卡了 {Math.max(1, Math.round(stallMs / 1000))} 秒。可以换一条线路，或再等等（再等 30 秒仍卡住会自动换线）。</span>
+                <div className="w-error-act">
+                  <button type="button" onClick={() => switchFallbackRef.current(true)}>换一条线路</button>
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => {
+                      stallSnoozeUntilRef.current = Date.now() + 30000;
+                      setStallMs(0);
+                      toast('好的，再等一会儿；仍卡住会自动换线路');
+                    }}
+                  >
+                    再等等
+                  </button>
+                  <button type="button" className="ghost" onClick={manualRetry}>重新加载</button>
+                </div>
+              </div>
             ) : null}
 
             {watch && mediaError ? (
@@ -1610,6 +1797,21 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
             </div>
 
             <div className="danmu-layer" ref={danmuLayerRef} aria-hidden="true" />
+
+            {/* 全屏时舞台外的聊天栏不可见：在舞台底部放一个低干扰的紧凑输入框（默认半透明，悬浮/聚焦变清晰） */}
+            {isFs ? (
+              <form className="fs-chat" autoComplete="off" onSubmit={sendChat}>
+                <input
+                  type="text"
+                  maxLength={200}
+                  placeholder="发个弹幕…（回车发送）"
+                  aria-label="全屏弹幕输入"
+                  value={chatText}
+                  onChange={(e) => setChatText(e.target.value)}
+                />
+                <button type="submit" aria-label="发送弹幕">发送</button>
+              </form>
+            ) : null}
           </div>
 
           <div className="pmeta">
