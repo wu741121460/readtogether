@@ -3,9 +3,10 @@
  *
  * 设计要点：
  * - 不新建房间：观看状态与聊天都挂在书房房间（room:{roomId}）下，复用书房连接与在线状态。
- * - 服务端是唯一真实来源：{作品, 集, 线路, 播放地址, position, playing, updatedAt}；
+ * - 服务端是唯一真实来源：{作品, 集, 线路, 播放地址, position, playing, speed, updatedAt}；
  *   每次操作更新 position 与 updatedAt(服务器时间) 后整份广播，客户端按
- *   expected = position + (serverNow - updatedAt) / 1000 计算当前应处的位置并自动对齐。
+ *   expected = position + (serverNow - updatedAt) / 1000 * speed 计算当前应处的位置并自动对齐。
+ *   倍速是房间级共享状态（两端同速播放），改倍速时用旧倍速把进度推进到当前时刻再提交，保证画面连续。
  * - updatedAt 必须是「状态真正生效」的时刻：起播/切集/换线要先完成源站解析再取时间戳，
  *   否则解析耗时会被算进播放进度，导致一开播就跳过片头、换线后两端进度回退。
  * - 同一房间的状态变更通过 withRoomLock 串行提交：耗时较长的源站解析放在锁外，
@@ -26,6 +27,16 @@ import {
 
 const MAX_POSITION = 12 * 60 * 60; // 12 小时上限，防止异常数值
 const CHAT_KEEP = 200;
+const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2]; // 与前端倍速档位一致
+
+function normalizeSpeed(v) {
+  const n = Number(v);
+  return SPEED_OPTIONS.includes(n) ? n : 1;
+}
+
+function fmtSpeed(v) {
+  return `${Number.isInteger(v) ? v.toFixed(1) : String(v)}x`;
+}
 
 function clampPosition(v) {
   const n = Number(v);
@@ -77,7 +88,8 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
   function livePositionAt(state, at = Date.now()) {
     const base = clampPosition(state?.position);
     if (!state?.playing) return base;
-    return clampPosition(base + Math.max(0, at - Number(state.updatedAt || at)) / 1000);
+    const speed = normalizeSpeed(state?.speed);
+    return clampPosition(base + (Math.max(0, at - Number(state.updatedAt || at)) / 1000) * speed);
   }
 
   async function loadState(roomId) {
@@ -264,6 +276,7 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
             urlExpiresAt: play.expiresAt,
             position: 0,
             playing: true,
+            speed: 1,
           }, by, at);
           notice(roomId, {
             kind: 'start',
@@ -276,7 +289,7 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
         });
       }
 
-      if (!['episode', 'line', 'play', 'pause', 'seek'].includes(action)) {
+      if (!['episode', 'line', 'play', 'pause', 'seek', 'speed'].includes(action)) {
         return reply.code(400).send({ error: '未知操作' });
       }
 
@@ -368,6 +381,28 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
               at,
             });
           }
+          return { state, serverNow: Date.now() };
+        });
+      }
+
+      /* ---------- 倍速（保持进度连续；两端同速播放） ---------- */
+      if (action === 'speed') {
+        const speed = normalizeSpeed(body.speed);
+        return await withRoomLock(roomId, async () => {
+          const cur = await loadState(roomId);
+          if (!cur || !cur.workId) return reply.code(409).send({ error: '还没有人放片' });
+          if (normalizeSpeed(cur.speed) === speed) return { state: cur, serverNow: Date.now() };
+          const at = Date.now();
+          // 用旧倍速把进度推进到切换时刻，再以新倍速继续，避免进度跳变
+          const position = livePositionAt(cur, at);
+          const state = await commitState(roomId, cur, { position, speed }, by, at);
+          notice(roomId, {
+            kind: 'speed',
+            userId: user.id,
+            displayName: user.displayName,
+            text: `${user.displayName} 把播放倍速调为 ${fmtSpeed(speed)}`,
+            at,
+          });
           return { state, serverNow: Date.now() };
         });
       }

@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import Hls from 'hls.js';
 import { api } from '../api';
 import { getSocket } from '../socket';
@@ -62,6 +62,7 @@ interface WatchState {
   urlExpiresAt: number | null;
   position: number;
   playing: boolean;
+  speed?: number; // 房间级共享倍速（1 / 1.25 / 1.5 …），旧状态缺省按 1 处理
   updatedAt: number;
   rev: number;
 }
@@ -105,17 +106,38 @@ const KIND_LABEL: Record<string, string> = {
 const unitOf = (kind: string) => (kind === 'movie' ? '部' : '集');
 const orSans = '···';
 
-// 同步参数（带回差，避免在阈值边缘来回抖动）：
-// - 偏差 ≤ DRIFT_SOFT_ON 视为已对齐，不做处理；
-// - 偏差进入 SOFT_ON~HARD 用最多 ±12% 的轻微变速追赶（浏览器默认保持音高），一直追到 ≤ DRIFT_SOFT_OFF 才恢复 1.0 倍速；
-// - 偏差 > DRIFT_HARD 连续命中两次直接跳转对齐；避免原先 0.6~2.2s 区间「不纠正也不提示」的同步空档。
-const DRIFT_SOFT_ON = 0.18;
-const DRIFT_SOFT_OFF = 0.08;
-const DRIFT_HARD = 0.85;
+// 同步参数（带回差，避免在阈值边缘来回抖动；以「两人各自看剧、边看边聊无感」为准，不追求毫秒级对齐）：
+// - 偏差 ≤ DRIFT_SOFT_ON（0.5s）视为正常，完全不干预（不调速、不跳转、不报黄）；
+// - 偏差进入 0.5~2.0s 在当前倍速基础上最多 ±8% 的轻微变速追赶（浏览器默认保持音高），追到 ≤ 0.25s 才恢复所选倍速；
+// - 偏差 > DRIFT_HARD（2.0s）连续命中两次才直接跳转对齐，避免常规抖动触发画面跳变。
+const DRIFT_SOFT_ON = 0.5;
+const DRIFT_SOFT_OFF = 0.25;
+const DRIFT_HARD = 2.0;
 const DRIFT_STRIKES = 2;
-const RATE_MAX = 0.12;
+const RATE_MAX = 0.08; // 追赶时最多在基准倍速上偏移 ±8%
+const CHIP_WARN = 1.5; // 偏差超过 1.5s 才把同步胶囊标黄并给「一键对齐」
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2]; // 可选倍速档位（与 server/watch.js 一致）
+const VOL_KEY = 'rt_watch_vol';
 // 全屏播放中无操作多久后自动收起进度条/控制栏/弹幕输入框（毫秒）
 const FS_CTL_HIDE_MS = 3500;
+
+function normSpeed(raw: unknown): number {
+  const n = Number(raw);
+  return SPEEDS.includes(n) ? n : 1;
+}
+function fmtSpeed(v: number): string {
+  return `${Number.isInteger(v) ? v.toFixed(1) : String(v)}x`;
+}
+function loadVolume(): number {
+  try {
+    const raw = localStorage.getItem(VOL_KEY);
+    if (raw === null) return 1;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 && n <= 1 ? Math.round(n * 100) / 100 : 1;
+  } catch {
+    return 1;
+  }
+}
 
 /* ------------------------------ 小工具 ------------------------------ */
 
@@ -177,6 +199,7 @@ const IcoSearch = () => <Svg size={14}><circle cx="11" cy="11" r="7" /><path d="
 const IcoClose = () => <Svg size={12}><path d="M6 6l12 12M18 6L6 18" /></Svg>;
 const IcoFull = () => <Svg size={15}><path d="M4.5 9V4.5H9M15 4.5h4.5V9M19.5 15v4.5H15M9 19.5H4.5V15" /></Svg>;
 const IcoVol = () => <Svg size={15}><path d="M4 9.5v5h3.5L12 18V6L7.5 9.5H4z" /><path d="M15.5 9.2a4 4 0 010 5.6M18 6.8a7.5 7.5 0 010 10.4" /></Svg>;
+const IcoVolLow = () => <Svg size={15}><path d="M4 9.5v5h3.5L12 18V6L7.5 9.5H4z" /><path d="M15.5 9.2a4 4 0 010 5.6" /></Svg>;
 const IcoMute = () => <Svg size={15}><path d="M4 9.5v5h3.5L12 18V6L7.5 9.5H4z" /><path d="M16 9.5l4.5 5M20.5 9.5l-4.5 5" /></Svg>;
 
 /* ============================== 页面 ============================== */
@@ -268,6 +291,15 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const [ended, setEnded] = useState(false);
   const [muted, setMuted] = useState(false);
   const [mutedByPolicy, setMutedByPolicy] = useState(false);
+  // 音量 0~1（本地偏好，不影响对方；静音单独记录，取消静音时恢复上一次非零音量）
+  const [volume, setVolume] = useState(loadVolume);
+  const volumeRef = useRef(volume);
+  const lastVolRef = useRef(volume > 0.001 ? volume : 1);
+  // 播放倍速菜单（房间级共享：改倍速后两端一起按新倍速播放）
+  const [spdOpen, setSpdOpen] = useState(false);
+  const spdBtnRef = useRef<HTMLButtonElement | null>(null);
+  const spdMenuRef = useRef<HTMLDivElement | null>(null);
+  const speedRef = useRef(1);
   const [isFs, setIsFs] = useState(false);
   // 全屏沉浸看护：播放中一段时间无操作自动收起进度条/控制栏/弹幕框，点一下屏幕（或移动鼠标、按键）重新出现
   const [fsIdle, setFsIdle] = useState(false);
@@ -278,7 +310,8 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
 
   const expectedOf = useCallback((s: WatchState | null, at = Date.now()): number => {
     if (!s) return 0;
-    const t = Math.max(0, s.position + (s.playing ? (at + offsetRef.current - s.updatedAt) / 1000 : 0));
+    const sp = normSpeed(s.speed);
+    const t = Math.max(0, s.position + (s.playing ? ((at + offsetRef.current - s.updatedAt) / 1000) * sp : 0));
     const max = durRef.current;
     return max > 0 ? Math.min(t, max) : t;
   }, []);
@@ -300,11 +333,12 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     }
   }, []);
 
-  /** 轻微变速追赶（播放速率限制在 1±RATE_MAX；HTMLMediaElement 默认保持音高） */
+  /** 轻微变速追赶（以当前倍速为基准最多 ±RATE_MAX；HTMLMediaElement 默认保持音高） */
   const setPlaybackRate = useCallback((rate: number) => {
     const v = videoRef.current;
     if (!v) return;
-    const r = Math.max(1 - RATE_MAX, Math.min(1 + RATE_MAX, Math.round(rate * 1000) / 1000));
+    const base = speedRef.current || 1;
+    const r = Math.max(base * (1 - RATE_MAX), Math.min(base * (1 + RATE_MAX), Math.round(rate * 1000) / 1000));
     if (Math.abs((v.playbackRate || 1) - r) > 0.004) {
       try {
         v.playbackRate = r;
@@ -314,9 +348,10 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const resetPlaybackRate = useCallback(() => {
     softSyncRef.current = false;
     const v = videoRef.current;
-    if (v && v.playbackRate !== 1) {
+    const base = speedRef.current || 1;
+    if (v && Math.abs((v.playbackRate || 1) - base) > 0.004) {
       try {
-        v.playbackRate = 1;
+        v.playbackRate = base;
       } catch {}
     }
   }, []);
@@ -331,6 +366,9 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       const already = readyKeyRef.current === key;
       readyKeyRef.current = key;
       resetPlaybackRate();
+      try {
+        v.volume = volumeRef.current;
+      } catch {}
       lastProgressAtRef.current = Date.now();
       lastCtRef.current = Number.isFinite(v.currentTime) ? v.currentTime : 0;
       stallSinceRef.current = 0;
@@ -459,7 +497,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       driftStrikesRef.current = 0;
       resetPlaybackRate();
       if (s.playing) {
-        if (Math.abs(v.currentTime - exp) > 0.35) {
+        if (Math.abs(v.currentTime - exp) > 0.6) {
           try {
             v.currentTime = exp;
           } catch {}
@@ -469,7 +507,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
         setBuffering(false);
         if (!v.paused) v.pause();
         const target = Math.max(0, s.position);
-        if (Math.abs(v.currentTime - target) > 0.25) {
+        if (Math.abs(v.currentTime - target) > 0.5) {
           try {
             v.currentTime = target;
           } catch {}
@@ -500,6 +538,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
         if (revRef.current >= 0) return; // 已经有了观看状态，迟到的空状态不再回退成待机
         if (hasSrvNow) offsetRef.current = serverNow - Date.now();
       }
+      speedRef.current = normSpeed(state?.speed);
       watchRef.current = state;
       setWatch(state);
       const key = mediaKeyOf(state);
@@ -624,9 +663,9 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   // 同步巡检（每 500ms）+ 卡顿看护：
   // - 媒体未就绪或进度停滞：不做任何偏差纠正（避免把缓冲中的画面越拉越远），并累计停滞时长；
   //   ≥6s 显示「加载缓慢」面板（换线路 / 再等等 / 重新加载），≥18s 自动换到推荐/官方线路（每集最多一次）；
-  // - 偏差 ≤ 0.18s：视为已对齐；
-  // - 偏差 0.18~0.85s：最多 ±12% 的轻微变速追赶（不跳画面、保持音高），追到 ≤ 0.08s 才恢复 1.0 倍速；
-  // - 偏差 > 0.85s 连续两次命中：直接 seek 对齐（同时给出轻提示）；
+  // - 偏差 ≤ 0.5s：视为正常（正常抖动/加载差异），不干预；
+  // - 偏差 0.5~2.0s：在当前倍速上最多 ±8% 的轻微变速追赶（不跳画面、保持音高），追到 ≤ 0.25s 才恢复所选倍速；
+  // - 偏差 > 2.0s 连续两次命中：直接 seek 对齐（同时给出轻提示）；
   // - 远端在播而本地意外停住：补播。页面从后台回到前台时立即巡检一次。
   const hasWatch = !!watch;
   useEffect(() => {
@@ -666,7 +705,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
         }
       }
 
-      // 进度是否真的在推进（正常 1x 播放每 500ms 前进约 0.5s；0.88x 变速也 >0.4s）
+      // 进度是否真的在推进（0.5x 播放每 500ms 也约前进 0.25s，远大于 0.02s）
       const playingNow = s.playing && !v.paused && !v.ended;
       const advancing = playingNow && Math.abs(v.currentTime - lastCtRef.current) > 0.02;
       if (advancing) {
@@ -713,8 +752,10 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
             } else if (ad > DRIFT_SOFT_ON || (softSyncRef.current && ad > DRIFT_SOFT_OFF)) {
               driftStrikesRef.current = 0;
               softSyncRef.current = true;
-              const adjust = Math.max(-RATE_MAX, Math.min(RATE_MAX, -d * 0.3));
-              setPlaybackRate(1 + adjust);
+              const base = speedRef.current || 1;
+              const maxAdj = RATE_MAX * base;
+              const adjust = Math.max(-maxAdj, Math.min(maxAdj, -d * 0.2));
+              setPlaybackRate(base + adjust);
             } else {
               driftStrikesRef.current = 0;
               resetPlaybackRate();
@@ -926,20 +967,118 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     [control, dur, resetPlaybackRate, toast],
   );
 
+  /** 倍速切换：两端共享，服务端用旧倍速把进度推进到切换时刻后按新倍速继续 */
+  const changeSpeed = useCallback(
+    (raw: number) => {
+      setSpdOpen(false);
+      const s = watchRef.current;
+      if (!s) return;
+      const next = normSpeed(raw);
+      if (normSpeed(s.speed) === next) return;
+      applyingUntilRef.current = Date.now() + 1500;
+      control({ action: 'speed', speed: next })
+        .then((st) => {
+          if (st) toast(next === 1 ? '已恢复 1.0x 倍速 · 两端同步' : `已切到 ${fmtSpeed(next)} 倍速 · 两端同步`);
+        })
+        .catch((err) => toast(errText(err, '倍速切换没有成功，请稍后再试')));
+    },
+    [control, toast],
+  );
+
   const toggleMute = useCallback(() => {
     const v = videoRef.current;
     if (!v) return;
-    v.muted = !v.muted;
-    setMuted(v.muted);
-    if (!v.muted) setMutedByPolicy(false);
+    if (v.muted || volumeRef.current <= 0.001) {
+      // 取消静音：音量为 0 时恢复到上一次非零音量（默认 100%）
+      const vol = volumeRef.current > 0.001 ? volumeRef.current : Math.min(1, Math.max(0.01, lastVolRef.current || 1));
+      if (vol !== volumeRef.current) setVolume(vol);
+      try {
+        v.volume = vol;
+      } catch {}
+      v.muted = false;
+      setMuted(false);
+      setMutedByPolicy(false);
+    } else {
+      v.muted = true;
+      setMuted(true);
+    }
+    fsWakeRef.current();
+  }, []);
+  /** 拖动音量滑块（0~1，仅本端生效）；拖到 0 等同静音，拖离 0 自动解除静音 */
+  const setVolumeTo = useCallback((raw: number) => {
+    const v = videoRef.current;
+    const vol = Math.max(0, Math.min(1, Math.round(raw * 100) / 100));
+    if (v) {
+      try {
+        v.volume = vol;
+      } catch {}
+      try {
+        v.muted = vol <= 0.001;
+      } catch {}
+    }
+    setVolume(vol);
+    setMuted(vol <= 0.001);
+    setMutedByPolicy(false);
+    fsWakeRef.current();
   }, []);
   const unmute = useCallback(() => {
     const v = videoRef.current;
     if (!v) return;
+    const vol = volumeRef.current > 0.001 ? volumeRef.current : Math.min(1, Math.max(0.01, lastVolRef.current || 1));
+    if (vol !== volumeRef.current) setVolume(vol);
+    try {
+      v.volume = vol;
+    } catch {}
     v.muted = false;
     setMuted(false);
     setMutedByPolicy(false);
   }, []);
+
+  // 音量 / 静音状态同步到 video 元素；音量按浏览器本地保存（不影响对方）
+  useEffect(() => {
+    volumeRef.current = volume;
+    if (volume > 0.001) lastVolRef.current = volume;
+    const v = videoRef.current;
+    if (v) {
+      try {
+        v.volume = volume;
+      } catch {}
+    }
+    try {
+      localStorage.setItem(VOL_KEY, String(volume));
+    } catch {}
+  }, [volume]);
+  useEffect(() => {
+    const v = videoRef.current;
+    if (v) {
+      try {
+        v.muted = muted;
+      } catch {}
+    }
+  }, [muted]);
+
+  // 倍速浮层：点击外部或按 Esc 收起；换集/换片时自动收起
+  useEffect(() => {
+    if (!spdOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Node | null;
+      if (!t) return;
+      if (spdMenuRef.current?.contains(t) || spdBtnRef.current?.contains(t)) return;
+      setSpdOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSpdOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [spdOpen]);
+  useEffect(() => {
+    setSpdOpen(false);
+  }, [watch?.workId, watch?.episodeToken]);
 
   const toggleFullscreen = useCallback(() => {
     const el = stageRef.current;
@@ -1490,6 +1629,9 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
 
   /* ------------------------------ 渲染数据 ------------------------------ */
   const isPlaying = !!watch?.playing;
+  const curSpeed = normSpeed(watch?.speed);
+  const volPct = Math.round(volume * 100);
+  const silent = muted || volume <= 0.001;
   const shownPos = dragT !== null ? dragT : tCur;
   const pct = dur > 0 ? Math.max(0, Math.min(1, shownPos / dur)) : 0;
   const bufPct = Math.max(0, Math.min(1, buf || 0));
@@ -1505,7 +1647,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
         ? 'paused'
         : drift === null
           ? 'ok'
-          : absDrift > 0.7
+          : absDrift > CHIP_WARN
             ? 'warn'
             : 'ok';
   // 服务端记录停在结尾附近即视为「已播完」：对端播放器本地 video 不会触发 ended，仍需与播完端保持一致文案
@@ -1518,7 +1660,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
         : '已暂停 · 两端同步'
       : drift === null
         ? '同步中'
-        : absDrift > 0.7
+        : absDrift > CHIP_WARN
           ? `偏差 ${absDrift.toFixed(1)}s · ${drift && drift > 0 ? '我快了' : '我慢了'}`
           : `同步中 · 偏差 ${absDrift.toFixed(1)}s`;
   const gs = goState();
@@ -1535,7 +1677,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   // 全屏沉浸：播放中 3.5 秒无操作 → 进度条 / 控制栏 / 标题栏 / 弹幕输入框一起淡出；
   // 暂停、拖拽进度、缓冲/卡顿、出错或正在输入弹幕时不收起（参考 B 站/YouTube 全屏播放器的行为）。
   // 用「最近操作时间 + 定时检查」而不是每次状态变化重置定时器，避免缓冲抖动把自动隐藏一直往后推。
-  fsCanHideRef.current = !!watch?.playing && !dragging && !chatText && !stallSlow && !mediaError && !mediaLoading && !buffering;
+  fsCanHideRef.current = !!watch?.playing && !dragging && !chatText && !stallSlow && !mediaError && !mediaLoading && !buffering && !spdOpen;
   useEffect(() => {
     if (!isFs) {
       fsIdleRef.current = false;
@@ -1857,14 +1999,70 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
                 ) : null}
                 <span className="ctl-sp" />
                 {watch ? (
-                  <button className="iconbtn ghost" type="button" title={muted ? '开启声音' : '静音'} aria-label={muted ? '开启声音' : '静音'} onClick={toggleMute}>
-                    {muted ? <IcoMute /> : <IcoVol />}
-                  </button>
+                  <>
+                    <button
+                      ref={spdBtnRef}
+                      className={`spdbtn${curSpeed !== 1 ? ' on' : ''}`}
+                      type="button"
+                      title="播放倍速（两端同速）"
+                      aria-label={`播放倍速，当前 ${fmtSpeed(curSpeed)}`}
+                      aria-haspopup="menu"
+                      aria-expanded={spdOpen}
+                      onClick={() => setSpdOpen((v) => !v)}
+                    >
+                      {fmtSpeed(curSpeed)}
+                    </button>
+                    <div className={`vol${silent ? ' off' : ''}`}>
+                      <button
+                        className="iconbtn ghost"
+                        type="button"
+                        title={silent ? `开启声音（当前音量 ${volPct}%）` : `静音（当前音量 ${volPct}%）`}
+                        aria-label={silent ? '开启声音' : '静音'}
+                        onClick={toggleMute}
+                      >
+                        {silent ? <IcoMute /> : volume < 0.5 ? <IcoVolLow /> : <IcoVol />}
+                      </button>
+                      <input
+                        className="vrange"
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={volPct}
+                        style={{ '--v': `${volPct}%` } as CSSProperties}
+                        title={`音量 ${volPct}%`}
+                        aria-label="音量"
+                        aria-valuetext={`${volPct}%`}
+                        onChange={(e) => setVolumeTo(Number(e.currentTarget.value) / 100)}
+                      />
+                    </div>
+                  </>
                 ) : null}
                 <button className="iconbtn ghost" type="button" title={isFs ? '退出全屏' : '全屏'} aria-label={isFs ? '退出全屏' : '全屏'} onClick={toggleFullscreen}>
                   <IcoFull />
                 </button>
               </div>
+              {spdOpen && watch ? (
+                <div className="spd-menu" role="menu" aria-label="播放倍速" ref={spdMenuRef}>
+                  {SPEEDS.slice()
+                    .reverse()
+                    .map((sp) => {
+                      const on = Math.abs(curSpeed - sp) < 0.001;
+                      return (
+                        <button
+                          key={sp}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={on}
+                          className={`spd-opt${on ? ' on' : ''}`}
+                          onClick={() => changeSpeed(sp)}
+                        >
+                          {fmtSpeed(sp)}
+                        </button>
+                      );
+                    })}
+                </div>
+              ) : null}
             </div>
 
             <div className="danmu-layer" ref={danmuLayerRef} aria-hidden="true" />

@@ -361,6 +361,77 @@ async function main() {
     await waitFor(lin.session, `!document.querySelector('video.w-video').paused`, { timeout: 10000, label: '林小溪继续' });
     await waitFor(chen.session, `(() => { const v = document.querySelector('video.w-video'); return !v.paused && v.currentTime > ${pv2.currentTime} + 0.4; })()`, { timeout: 10000, label: '陈默同步继续' });
 
+    /* ---------- 6b. 倍速（两端共享）与音量滑块（本端） ---------- */
+    console.log('6.5) 倍速与音量：控制栏出现倍速按钮与音量滑块；切 1.5x 两端同速；音量仅本端生效');
+    await waitFor(lin.session, `(() => { const v = document.querySelector('video.w-video'); return !v.paused && v.readyState >= 2; })()`, { timeout: 10000, label: '倍速测试前林小溪在播' });
+    await waitFor(chen.session, `(() => { const v = document.querySelector('video.w-video'); return !v.paused && v.readyState >= 2; })()`, { timeout: 10000, label: '倍速测试前陈默在播' });
+    const ctlStart = await ev(lin.session, `(() => {
+      const spd = document.querySelector('.ctl-row .spdbtn');
+      const vr = document.querySelector('.ctl-row .vrange');
+      const volBtn = document.querySelector('.vol .iconbtn');
+      return { spdText: spd ? spd.innerText.trim() : '', spdTitle: spd ? spd.title : '', vrType: vr ? vr.type : '', vrMin: vr ? vr.min : '', vrMax: vr ? vr.max : '', vrVal: vr ? Number(vr.value) : -1, volBtn: !!volBtn };
+    })()`);
+    results.info.controlsSpeedVol = ctlStart;
+    check('控制栏出现倍速按钮（1.0x）与音量滑块（0~100，默认 100）+ 静音按钮', ctlStart.spdText === '1.0x' && /两端同速/.test(ctlStart.spdTitle) && ctlStart.vrType === 'range' && ctlStart.vrMax === '100' && ctlStart.vrVal === 100 && ctlStart.volBtn, JSON.stringify(ctlStart));
+
+    await clickSel(lin.session, '.ctl-row .spdbtn');
+    await waitFor(lin.session, `!!document.querySelector('.spd-menu')`, { label: '倍速菜单弹出' });
+    await sleep(250);
+    const spdMenu = await ev(lin.session, `(() => ({ opts: [...document.querySelectorAll('.spd-menu .spd-opt')].map(b => b.innerText.trim()), on: [...document.querySelectorAll('.spd-menu .spd-opt.on')].map(b => b.innerText.trim()), role: (document.querySelector('.spd-menu') || {}).getAttribute('role') }))()`);
+    results.info.speedMenu = spdMenu;
+    check('倍速菜单：6 档（2.0x/1.5x/1.25x/1.0x/0.75x/0.5x），当前选中 1.0x', spdMenu.role === 'menu' && JSON.stringify(spdMenu.opts) === JSON.stringify(['2.0x', '1.5x', '1.25x', '1.0x', '0.75x', '0.5x']) && spdMenu.on[0] === '1.0x', JSON.stringify(spdMenu));
+    await shot(lin.session, '32d-watch-speed-menu.png');
+    await clickByText(lin.session, '.spd-menu .spd-opt', '1.5x');
+    await waitFor(lin.session, `(async () => { const j = await fetch('/api/watch/state').then(r => r.json()); return j.state && j.state.speed === 1.5; })()`, { timeout: 8000, label: '服务端倍速=1.5' });
+    await waitFor(lin.session, `(() => { const v = document.querySelector('video.w-video'); return Math.abs(v.playbackRate - 1.5) <= 0.2; })()`, { timeout: 6000, label: '林小溪端按 1.5x 播放' });
+    await waitFor(chen.session, `(() => { const v = document.querySelector('video.w-video'); return Math.abs(v.playbackRate - 1.5) <= 0.2; })()`, { timeout: 6000, label: '陈默端按 1.5x 播放' });
+    await sleep(700);
+    const ratePair = await Promise.all([ev(lin.session, `document.querySelector('video.w-video').playbackRate`), ev(chen.session, `document.querySelector('video.w-video').playbackRate`)]);
+    const spdNow = await Promise.all([vid(lin.session), vid(chen.session)]);
+    const spdSt = await serverState(lin.session);
+    const spdUi = await ev(lin.session, `({ text: document.querySelector('.ctl-row .spdbtn').innerText.trim(), on: document.querySelector('.ctl-row .spdbtn').classList.contains('on'), menuOpen: !!document.querySelector('.spd-menu') })`);
+    const chenSpeedNotice = await ev(chen.session, `[...document.querySelectorAll('.msgs .sysln')].map(e => e.innerText.replace(/\\s+/g, ' ').trim()).filter(t => t.includes('倍速'))`);
+    results.info.speed15 = { state: spdSt.state && { speed: spdSt.state.speed, playing: spdSt.state.playing }, ratePair, spdUi, lin: spdNow[0], chen: spdNow[1], notice: chenSpeedNotice };
+    check('切到 1.5x：服务端记录 speed=1.5，本端按 1.5x 播放，菜单收起、按钮显示 1.5x 并高亮', spdSt.state?.speed === 1.5 && ratePair[0] > 1.3 && ratePair[0] < 1.7 && !spdUi.menuOpen && spdUi.text === '1.5x' && spdUi.on, JSON.stringify({ rate: ratePair[0], text: spdUi.text }));
+    check('切到 1.5x：陈默端自动同速（playbackRate≈1.5）并收到系统提示', spdNow[1].paused === false && Math.abs(ratePair[1] - 1.5) <= 0.25 && chenSpeedNotice.some((t) => t.includes('1.5x')), `陈默 rate=${ratePair[1]} | ${chenSpeedNotice.join(' || ')}`);
+    const adv0 = await Promise.all([vid(lin.session), vid(chen.session)]);
+    await sleep(2000);
+    const adv1 = await Promise.all([vid(lin.session), vid(chen.session)]);
+    const advL = adv1[0].currentTime - adv0[0].currentTime;
+    const advC = adv1[1].currentTime - adv0[1].currentTime;
+    results.info.speedAdvance = { lin: advL, chen: advC };
+    check('1.5x 同步推进：2 秒内两端各前进约 2.4~3.6s 且两端偏差 ≤ 2s', advL >= 2.4 && advL <= 3.6 && advC >= 2.4 && advC <= 3.6 && Math.abs(adv1[0].currentTime - adv1[1].currentTime) <= 2, `林 +${advL.toFixed(2)}s 陈 +${advC.toFixed(2)}s 差=${Math.abs(adv1[0].currentTime - adv1[1].currentTime).toFixed(2)}s`);
+    // 切回 1.0x
+    await clickSel(lin.session, '.ctl-row .spdbtn');
+    await waitFor(lin.session, `!!document.querySelector('.spd-menu')`, { label: '倍速菜单再次弹出' });
+    await clickByText(lin.session, '.spd-menu .spd-opt', '1.0x');
+    await waitFor(lin.session, `(async () => { const j = await fetch('/api/watch/state').then(r => r.json()); return j.state && j.state.speed === 1; })()`, { timeout: 8000, label: '服务端倍速恢复 1' });
+    await waitFor(lin.session, `(() => { const v = document.querySelector('video.w-video'); return Math.abs(v.playbackRate - 1) <= 0.13; })()`, { timeout: 5000, label: '林小溪端恢复 1x' }).catch(() => {});
+    await waitFor(chen.session, `(() => { const v = document.querySelector('video.w-video'); return Math.abs(v.playbackRate - 1) <= 0.13; })()`, { timeout: 5000, label: '陈默端恢复 1x' }).catch(() => {});
+    await sleep(400);
+    const back1 = await Promise.all([vid(lin.session), vid(chen.session)]);
+    const backRate = await Promise.all([ev(lin.session, `document.querySelector('video.w-video').playbackRate`), ev(chen.session, `document.querySelector('video.w-video').playbackRate`)]);
+    results.info.speedBack = { linRate: backRate[0], chenRate: backRate[1], lin: back1[0].currentTime, chen: back1[1].currentTime };
+    check('恢复 1.0x：两端 playbackRate 回到 1（±0.2），进度仍同步（偏差 ≤ 2s）', Math.abs(backRate[0] - 1) <= 0.2 && Math.abs(backRate[1] - 1) <= 0.2 && Math.abs(back1[0].currentTime - back1[1].currentTime) <= 2, `林 rate=${backRate[0]} 陈 rate=${backRate[1]} 林=${back1[0].currentTime}s 陈=${back1[1].currentTime}s`);
+
+    // 音量滑块（本端生效，不影响对方）
+    await setInput(lin.session, '.ctl-row .vrange', '35');
+    await sleep(300);
+    const volInfo = await ev(lin.session, `(() => { const v = document.querySelector('video.w-video'); const r = document.querySelector('.ctl-row .vrange'); const b = document.querySelector('.vol .iconbtn'); return { volume: +v.volume.toFixed(2), muted: v.muted, rangeVal: Number(r.value), volTitle: b.title, stored: localStorage.getItem('rt_watch_vol') }; })()`);
+    const chenVol = await vid(chen.session);
+    results.info.volume35 = { lin: volInfo, chen: chenVol.volume };
+    check('音量滑块调到 35%：林小溪端 video.volume≈0.35 且未静音，偏好写入 localStorage', volInfo.volume === 0.35 && volInfo.muted === false && volInfo.rangeVal === 35 && volInfo.stored === '0.35' && /35%/.test(volInfo.volTitle), JSON.stringify(volInfo));
+    check('音量仅本端生效：陈默端音量不受影响（仍为 1）', Math.abs(chenVol.volume - 1) < 0.001 && chenVol.muted === false, `陈默 volume=${chenVol.volume}`);
+    await shot(lin.session, '32e-watch-volume.png');
+    await setInput(lin.session, '.ctl-row .vrange', '0');
+    await sleep(250);
+    const vol0 = await ev(lin.session, `(() => { const v = document.querySelector('video.w-video'); const b = document.querySelector('.vol .iconbtn'); return { volume: v.volume, muted: v.muted, label: b.getAttribute('aria-label'), title: b.title }; })()`);
+    check('音量拖到 0：video 静音（muted=true）且按钮显示「开启声音」', vol0.volume === 0 && vol0.muted === true && vol0.label === '开启声音', JSON.stringify(vol0));
+    await clickSel(lin.session, '.vol .iconbtn');
+    await sleep(250);
+    const volBack = await ev(lin.session, `(() => { const v = document.querySelector('video.w-video'); return { volume: +v.volume.toFixed(2), muted: v.muted, rangeVal: Number(document.querySelector('.ctl-row .vrange').value), label: document.querySelector('.vol .iconbtn').getAttribute('aria-label') }; })()`);
+    check('点静音按钮：恢复上一次非零音量（35%）并解除静音', volBack.volume === 0.35 && volBack.muted === false && volBack.rangeVal === 35 && volBack.label === '静音', JSON.stringify(volBack));
+
     /* ---------- 7. 拖动进度条 ---------- */
     console.log('7) 林小溪拖动进度条到约 55%，陈默端同步跳转');
     const seekInfo = await ev(lin.session, `(() => {
@@ -401,6 +472,8 @@ async function main() {
         try {
           await waitFor(chen.session, `(() => { const v = document.querySelector('video.w-video'); return v.readyState >= 2 && !v.paused && v.currentTime > 0.4 && (v.currentSrc || '').startsWith('blob:'); })()`, { timeout: 45000, label: '陈默端切到 m3u8 线路后播放' });
           await waitFor(lin.session, `(() => { const v = document.querySelector('video.w-video'); return v.readyState >= 2 && !v.paused && v.currentTime > 0.4 && (v.currentSrc || '').startsWith('blob:'); })()`, { timeout: 30000, label: '林小溪端切到 m3u8 线路后播放' });
+          // HLS 首帧就绪时刻两端有先后：留出 500ms 巡检的硬对齐时间（偏差 > 0.85s 连续两次即自动 seek）再测偏差
+          await sleep(1800);
           const stNow = await serverState(lin.session);
           if (stNow.state?.lineKind === 'm3u8') { m3u = cand; m3uOk = true; break; }
           m3uErr = `${cand.name}: 服务端线路=${stNow.state?.lineLabel || ''}/${stNow.state?.lineKind || ''}`;
