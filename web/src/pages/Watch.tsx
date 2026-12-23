@@ -300,13 +300,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const spdBtnRef = useRef<HTMLButtonElement | null>(null);
   const spdMenuRef = useRef<HTMLDivElement | null>(null);
   const speedRef = useRef(1);
-  // 全屏：原生 Fullscreen API（桌面 / Android / iPadOS 多数浏览器）+ 页面内全屏兜底（iPhone Safari 不支持元素全屏）
-  const [nativeFs, setNativeFs] = useState(false);
-  const [cssFs, setCssFs] = useState(false);
-  const isFs = nativeFs || cssFs;
-  const cssFsRef = useRef(false);
-  cssFsRef.current = cssFs;
-  const fsReqRef = useRef(0);
+  const [isFs, setIsFs] = useState(false);
   // 全屏沉浸看护：播放中一段时间无操作自动收起进度条/控制栏/弹幕框，点一下屏幕（或移动鼠标、按键）重新出现
   const [fsIdle, setFsIdle] = useState(false);
   const fsIdleRef = useRef(false);
@@ -911,53 +905,10 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   };
 
   useEffect(() => {
-    const fsEl = () => document.fullscreenElement || (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement || null;
-    const onFs = () => {
-      const on = Boolean(fsEl());
-      setNativeFs(on);
-      if (on) {
-        // 原生全屏已生效：作废之前排队的「接口存在但不生效」兜底检查，并退出页面内全屏态
-        fsReqRef.current += 1;
-        setCssFs(false);
-      }
-    };
+    const onFs = () => setIsFs(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFs);
-    document.addEventListener('webkitfullscreenchange', onFs);
-    return () => {
-      document.removeEventListener('fullscreenchange', onFs);
-      document.removeEventListener('webkitfullscreenchange', onFs);
-    };
+    return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
-
-  // 页面内全屏兜底（iPhone Safari 无元素全屏 API / 原生调用被拒绝）：锁住背景滚动、支持 Esc 退出、尝试锁横屏（不支持则忽略）；样式见 .stage.fs-css
-  useEffect(() => {
-    if (!cssFs) return;
-    const html = document.documentElement;
-    const body = document.body;
-    const prev = { htmlOverflow: html.style.overflow, bodyOverflow: body.style.overflow, bodyOverscroll: body.style.overscrollBehavior };
-    html.style.overflow = 'hidden';
-    body.style.overflow = 'hidden';
-    body.style.overscrollBehavior = 'none';
-    body.classList.add('watch-css-fs');
-    try {
-      const p = (screen as unknown as { orientation?: { lock?: (o: string) => Promise<void> } }).orientation?.lock?.('landscape');
-      if (p && typeof p.catch === 'function') p.catch(() => {});
-    } catch {}
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setCssFs(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      html.style.overflow = prev.htmlOverflow;
-      body.style.overflow = prev.bodyOverflow;
-      body.style.overscrollBehavior = prev.bodyOverscroll;
-      body.classList.remove('watch-css-fs');
-      window.removeEventListener('keydown', onKey);
-      try {
-        (screen as unknown as { orientation?: { unlock?: () => void } }).orientation?.unlock?.();
-      } catch {}
-    };
-  }, [cssFs]);
 
   /* ------------------------------ 播放控制（本端操作 → 广播） ------------------------------ */
 
@@ -1132,56 +1083,11 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const toggleFullscreen = useCallback(() => {
     const el = stageRef.current;
     if (!el) return;
-    const seq = ++fsReqRef.current;
-    // 页面内全屏兜底中 → 退出
-    if (cssFsRef.current) {
-      setCssFs(false);
-      return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else {
+      el.requestFullscreen?.().catch(() => {});
     }
-    const d = document as Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => void };
-    const nativeEl = document.fullscreenElement || d.webkitFullscreenElement || null;
-    // 原生全屏中 → 退出
-    if (nativeEl) {
-      try {
-        if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
-        else d.webkitExitFullscreen?.();
-      } catch {}
-      return;
-    }
-    // iPhone Safari 没有元素全屏 API：进入「页面内全屏」（CSS 铺满视口，保留自定义控制栏、弹幕与聊天）
-    const req =
-      (el as HTMLElement & { requestFullscreen?: () => Promise<void> | void; webkitRequestFullscreen?: () => Promise<void> | void }).requestFullscreen ||
-      (el as HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void }).webkitRequestFullscreen;
-    if (!req) {
-      setCssFs(true);
-      return;
-    }
-    const fallback = () => {
-      if (fsReqRef.current !== seq) return;
-      if (document.fullscreenElement || d.webkitFullscreenElement) return;
-      setCssFs(true);
-    };
-    let ret: unknown;
-    try {
-      ret = req.call(el);
-    } catch {
-      fallback();
-      return;
-    }
-    if (ret && typeof (ret as Promise<void>).then === 'function') {
-      (ret as Promise<void>).then(
-        () => {
-          if (fsReqRef.current !== seq) return;
-          if (!document.fullscreenElement && !d.webkitFullscreenElement) fallback();
-        },
-        () => fallback(),
-      );
-    }
-    // 某些内置浏览器/旧版 WebKit 接口存在但既不生效也不报错：稍后确认仍未进入原生全屏则用页面内全屏兜底
-    window.setTimeout(() => {
-      if (fsReqRef.current !== seq) return;
-      if (!document.fullscreenElement && !d.webkitFullscreenElement && !cssFsRef.current) setCssFs(true);
-    }, 450);
   }, []);
 
   // 进度条拖动
@@ -1945,7 +1851,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       <div className={`watch-wrap lay-${layout}`}>
         {/* ---------- 播放器 ---------- */}
         <section className="w-player" aria-label="一起看播放器">
-          <div className={`stage${watch ? '' : ' idle'}${watch && !watch.playing ? ' paused' : ''}${isFs && fsIdle ? ' fs-idle' : ''}${cssFs ? ' fs-css' : ''}`} ref={stageRef}>
+          <div className={`stage${watch ? '' : ' idle'}${watch && !watch.playing ? ' paused' : ''}${isFs && fsIdle ? ' fs-idle' : ''}`} ref={stageRef}>
             <video
               ref={videoRef}
               className="w-video"

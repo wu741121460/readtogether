@@ -1116,26 +1116,6 @@ img { -webkit-user-drag: none; }
   user-select: none;
 }
 .watch-view .stage:fullscreen { border-radius: 0; aspect-ratio: auto; width: 100vw; height: 100vh; background: #000; box-shadow: none; }
-/* iPhone Safari 不支持元素全屏：页面内全屏兜底（fixed 铺满可视视口，保留自定义控制栏/弹幕/聊天） */
-.watch-view .stage.fs-css {
-  position: fixed;
-  inset: 0;
-  z-index: 9999;
-  width: 100vw;
-  height: 100vh;
-  height: 100dvh;
-  max-width: none;
-  max-height: none;
-  margin: 0;
-  border-radius: 0;
-  aspect-ratio: auto;
-  background: #000;
-  box-shadow: none;
-  overscroll-behavior: contain;
-  touch-action: manipulation;
-}
-body.watch-css-fs { overflow: hidden; overscroll-behavior: none; }
-body.watch-css-fs #snack { z-index: 10001; }
 
 /* 全屏弹幕输入：收在底部控制区里、进度条正上方，与控制栏一起自动淡出；默认半透明不抢画面，悬浮/聚焦变清晰 */
 .watch-view .fs-chat {
@@ -1275,16 +1255,6 @@ body.watch-css-fs #snack { z-index: 10001; }
 .watch-view .p-ctl { position: absolute; left: 0; right: 0; bottom: 0; z-index: 6; padding: 8px 16px 12px; color: #fff; transition: opacity 0.25s ease; }
 .watch-view .stage.idle .p-ctl { opacity: 0.45; }
 .watch-view .stage:fullscreen .p-ctl { padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
-.watch-view .stage.fs-css .p-ctl {
-  padding-left: calc(16px + env(safe-area-inset-left, 0px));
-  padding-right: calc(16px + env(safe-area-inset-right, 0px));
-  padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
-}
-.watch-view .stage.fs-css .p-top {
-  padding-top: calc(14px + env(safe-area-inset-top, 0px));
-  padding-left: calc(16px + env(safe-area-inset-left, 0px));
-  padding-right: calc(16px + env(safe-area-inset-right, 0px));
-}
 /* 全屏播放中无操作：标题栏、上下渐变、进度条、控制栏和弹幕输入框整体淡出，只留干净画面（点一下屏幕恢复） */
 .watch-view .stage.fs-idle { cursor: none; }
 .watch-view .stage.fs-idle .p-top,
@@ -1530,24 +1500,15 @@ body.watch-css-fs #snack { z-index: 10001; }
 }
 /* 手机横屏全屏：压薄底部控制区，给画面和字幕留更多空间（控制栏仍会无操作自动隐藏） */
 @media (orientation: landscape) and (max-height: 500px) {
-  .watch-view .stage:fullscreen .p-top,
-  .watch-view .stage.fs-css .p-top { padding-top: 8px; padding-bottom: 8px; }
-  .watch-view .stage:fullscreen .p-ctl,
-  .watch-view .stage.fs-css .p-ctl { padding-top: 4px; padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px)); }
-  .watch-view .stage:fullscreen .bar,
-  .watch-view .stage.fs-css .bar { height: 20px; }
-  .watch-view .stage:fullscreen .ctl-row,
-  .watch-view .stage.fs-css .ctl-row { min-height: 28px; margin-top: 0; }
-  .watch-view .stage:fullscreen .iconbtn,
-  .watch-view .stage.fs-css .iconbtn { width: 28px; height: 28px; border-radius: 8px; }
-  .watch-view .stage:fullscreen .spdbtn,
-  .watch-view .stage.fs-css .spdbtn { height: 28px; min-width: 40px; padding: 0 7px; }
-  .watch-view .stage:fullscreen .vrange,
-  .watch-view .stage.fs-css .vrange { width: 56px; }
-  .watch-view .stage:fullscreen .spd-menu,
-  .watch-view .stage.fs-css .spd-menu { bottom: calc(100% + 1px); }
-  .watch-view .stage:fullscreen .fs-chat,
-  .watch-view .stage.fs-css .fs-chat { width: min(240px, 50vw); margin-bottom: 3px; padding: 3px 4px 3px 12px; }
+  .watch-view .stage:fullscreen .p-top { padding: 8px 14px; }
+  .watch-view .stage:fullscreen .p-ctl { padding: 4px 12px calc(6px + env(safe-area-inset-bottom, 0px)); }
+  .watch-view .stage:fullscreen .bar { height: 20px; }
+  .watch-view .stage:fullscreen .ctl-row { min-height: 28px; margin-top: 0; }
+  .watch-view .stage:fullscreen .iconbtn { width: 28px; height: 28px; border-radius: 8px; }
+  .watch-view .stage:fullscreen .spdbtn { height: 28px; min-width: 40px; padding: 0 7px; }
+  .watch-view .stage:fullscreen .vrange { width: 56px; }
+  .watch-view .stage:fullscreen .spd-menu { bottom: calc(100% + 1px); }
+  .watch-view .stage:fullscreen .fs-chat { width: min(240px, 50vw); margin-bottom: 3px; padding: 3px 4px 3px 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .watch-view *, .watch-view *::before, .watch-view *::after { animation-duration: 0.001s !important; transition-duration: 0.001s !important; }
