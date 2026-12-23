@@ -972,19 +972,21 @@ if (!fs.existsSync(EDGE)) {
     });
 
     /* ---------- B07 小幅偏差：变速软追赶 ---------- */
-    await group('B07', '小幅偏差（0.55s）：轻微变速自动收敛，无需跳帧', async () => {
+    await group('B07', '小幅偏差（0.55s，超出 0.5s 宽容带）：仅用 ≤8% 的轻微变速柔和收敛，不跳帧', async () => {
       await ev(chenPage.session, `(() => { const v = document.querySelector('video.w-video'); v.currentTime = Math.max(0.1, v.currentTime - 0.55); })()`);
       await sleep(140);
       const p1 = await pairInfo();
       const start = nowMs();
       let convergedAt = null;
       let anyPaused = false;
+      let maxRateDev = 0;
       const samples = [];
       while (nowMs() - start < 10000) {
         const p = await pairInfo();
         samples.push(p.diff);
+        maxRateDev = Math.max(maxRateDev, Math.abs(p.chen.rate - 1), Math.abs(p.lin.rate - 1));
         if (p.chen?.paused || p.lin?.paused) anyPaused = true;
-        if (p.absDiff <= 0.22) {
+        if (p.absDiff <= 0.25) {
           convergedAt = nowMs() - start;
           break;
         }
@@ -1001,9 +1003,9 @@ if (!fs.existsSync(EDGE)) {
         }
         await sleep(220);
       }
-      results.info.softDrift = { initialDiff: p1.diff, convergedAt, samples: samples.slice(-8), settledAt, finalDiff: pEnd.diff, finalRate: pEnd.chen.rate, linRate: pEnd.lin.rate };
+      results.info.softDrift = { initialDiff: p1.diff, convergedAt, maxRateDev, samples: samples.slice(-8), settledAt, finalDiff: pEnd.diff, finalRate: pEnd.chen.rate, linRate: pEnd.lin.rate };
       check('B07', '人为制造 0.55s 偏差成功（初始差 ∈ [0.35, 0.8]）', p1.diff >= 0.35 && p1.diff <= 0.8, `初始差=${p1.diff}s`);
-      check('B07', '未触发跳转，通过变速在 10s 内收敛到 ≤ 0.22s（修复前会一直停在 0.55s）', convergedAt !== null && convergedAt <= 10000, `收敛耗时=${convergedAt}ms，采样差=${samples.slice(-6).join('/')}`);
+      check('B07', '全程变速偏移 ≤ 8%，通过变速在 10s 内收敛到 ≤ 0.25s（不跳画面）', convergedAt !== null && convergedAt <= 10000 && maxRateDev <= 0.085, `收敛耗时=${convergedAt}ms 最大速率偏移=${maxRateDev.toFixed(3)} 采样差=${samples.slice(-6).join('/')}`);
       check('B07', '追赶过程两端均保持播放（不暂停/不卡住）', !anyPaused && !pEnd.chen.paused && !pEnd.lin.paused, `anyPaused=${anyPaused}`);
       check('B07', '收敛后两端速度回到 1.0 倍速，末端偏差 ≤ 0.3s', settledAt !== null && Math.abs(pEnd.chen.rate - 1) <= 0.004 && Math.abs(pEnd.lin.rate - 1) <= 0.004 && pEnd.absDiff <= 0.3, `settledAt=${settledAt}ms rate=${pEnd.chen.rate}/${pEnd.lin.rate} 末端差=${pEnd.diff}s`);
     });
@@ -1039,6 +1041,49 @@ if (!fs.existsSync(EDGE)) {
       check('B08', '3.5s 内自动对齐到 ≤ 0.45s', convergedAt !== null && convergedAt <= 3500, `收敛耗时=${convergedAt}ms 末端差=${pEnd.diff}s`);
       check('B08', '对齐时显示「进度偏差已自动对齐」轻提示', /进度偏差已自动对齐/.test(toastSeen), toastSeen || '未捕获到提示');
       check('B08', '对齐后两端仍在播放且速度恢复 1.0', !pEnd.lin.paused && !pEnd.chen.paused && Math.abs(pEnd.chen.rate - 1) <= 0.004 && Math.abs(pEnd.lin.rate - 1) <= 0.004 && pEnd.absDiff <= 0.45, `settledAt=${settledAt} rate=${pEnd.chen.rate}/${pEnd.lin.rate} diff=${pEnd.diff}s`);
+    });
+
+    /* ---------- B23 宽容带：≤0.5s 偏差完全不干预、不打扰 ---------- */
+    await group('B23', '宽容带（≤0.5s）：约 0.3s 偏差不做任何纠正，不变速、不跳跃、胶囊保持绿色无「一键对齐」', async () => {
+      // 先等 B08 的巡检结果刷新与「已自动对齐」残留提示消失，避免把上一用例的提示算到本用例头上
+      await sleep(700);
+      for (let i = 0; i < 12; i++) {
+        const snack = await ev(chenPage.session, `(document.querySelector('#snack') || {}).innerText || ''`);
+        if (!/自动对齐/.test(snack)) break;
+        await sleep(260);
+      }
+      // 以「服务端时间轴推算的期望进度」为参照，把陈默调后约 0.3s（落在 0.5s 宽容带内）；
+      // 注意不能用林小溪的本地播放点当参照——她本身可能就在宽容带内（≤0.5s）略有偏差，叠加后会超出 0.5s
+      const stRef = await serverState();
+      const expRef = Math.max(0, Number(stRef.position || 0) + (stRef.playing ? ((Date.now() - Number(stRef.updatedAt || Date.now())) / 1000) * (Number(stRef.speed) || 1) : 0));
+      await ev(chenPage.session, `(() => { const v = document.querySelector('video.w-video'); v.currentTime = Math.max(0.1, ${expRef} - 0.3); })()`);
+      await sleep(700); // 等 500ms 巡检刷新 drift 与胶囊文案
+      const p0 = await pairInfo();
+      const chip0 = await ev(chenPage.session, `(document.querySelector('.syncchip') || {}).innerText || ''`);
+      const start = nowMs();
+      let maxRateDev = 0;
+      let sawAlign = false;
+      let sawWarn = false;
+      let sawToast = false;
+      let sawPaused = false;
+      let chipFinal = '';
+      let p = p0;
+      while (nowMs() - start < 2800) {
+        p = await pairInfo();
+        maxRateDev = Math.max(maxRateDev, Math.abs(p.chen.rate - 1), Math.abs(p.lin.rate - 1));
+        if (p.chen?.paused || p.lin?.paused) sawPaused = true;
+        const ui = await ev(chenPage.session, `(() => { const c = document.querySelector('.syncchip'); return { cls: c ? c.className : '', text: c ? c.innerText.trim() : '', align: !!document.querySelector('.alignbtn'), snack: (document.querySelector('#snack') || {}).innerText || '' }; })()`);
+        if (ui.align) sawAlign = true;
+        if (String(ui.cls).split(/\s+/).includes('warn')) sawWarn = true;
+        if (/自动对齐/.test(ui.snack)) sawToast = true;
+        chipFinal = ui.text;
+        await sleep(260);
+      }
+      const chipNum = (chipFinal.match(/偏差\s*([\d.]+)s/) || [])[1];
+      results.info.toleranceBand = { initialDiff: p0.diff, finalDiff: p.diff, chip0, chipFinal, chipNum, maxRateDev, sawAlign, sawWarn, sawToast, sawPaused };
+      check('B23', '陈默端进入宽容带：胶囊显示偏差 0.2~0.5s 且为绿色「同步中」', /同步中/.test(chip0) && chipNum !== undefined && Number(chipNum) >= 0.2 && Number(chipNum) <= 0.5, `chip0=${chip0} chipNum=${chipNum}`);
+      check('B23', '宽容带内不纠正：2.8s 内不变速（两端保持 1.0 倍速）、偏差基本不变、两端持续播放', maxRateDev <= 0.004 && Math.abs(Math.abs(p.diff) - Math.abs(p0.diff)) <= 0.12 && !sawPaused && !p.chen.paused && !p.lin.paused && Math.abs(p.diff) <= 0.55, `rateDev=${maxRateDev} ${p0.diff}→${p.diff} paused=${sawPaused}`);
+      check('B23', '不跳转也不打扰：无「一键对齐」按钮、无自动对齐提示、胶囊保持绿色（非 warn）', !sawAlign && !sawToast && !sawWarn, `align=${sawAlign} toast=${sawToast} warn=${sawWarn}`);
     });
 
     /* ---------- B09 断线重连：补状态 + 补聊天 ---------- */
