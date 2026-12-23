@@ -1522,6 +1522,77 @@ if (!fs.existsSync(EDGE)) {
       await sleep(500);
     });
 
+    /* ---------- B24 页面内全屏兜底（iPhone Safari 不支持元素全屏） ---------- */
+    await group('B24', 'iPhone 等不支持 Fullscreen API 的浏览器：点全屏进入页面内全屏（铺满视口、保留控制栏/弹幕/聊天），同样自动隐藏并正常退出', async () => {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 844, height: 390, deviceScaleFactor: 2, mobile: true }, linPage.session);
+      await sleep(380);
+      const needRestart = await ev(linPage.session, `(() => { const v = document.querySelector('video.w-video'); return !v || v.ended || !(v.duration > 0) || v.duration - v.currentTime < 22; })()`);
+      if (needRestart) {
+        const curSt = await serverState();
+        await call(linCookie, 'POST', '/api/watch/control', { action: 'seek', position: 0 });
+        if (!curSt?.playing) await call(linCookie, 'POST', '/api/watch/control', { action: 'play', position: 0 });
+        await waitFor(linPage.session, `(() => { const v = document.querySelector('video.w-video'); return !!v && !v.paused && v.ended === false && v.currentTime < 12; })()`, { timeout: 9000, label: 'B24 前把测试片重置到开头（保证有足够播放时长）' });
+        await sleep(300);
+      }
+      const playingBefore = await ev(linPage.session, `(() => { const v = document.querySelector('video.w-video'); return !!v && !v.paused && !v.ended; })()`);
+      check('B24', '进入页面内全屏前视频处于播放中', playingBefore === true, `playing=${playingBefore}`);
+      try {
+        // 模拟 iPhone Safari：元素上没有 requestFullscreen / webkitRequestFullscreen
+        await ev(linPage.session, `(() => {
+          const st = document.querySelector('.stage');
+          try { st.requestFullscreen = undefined; } catch {}
+          try { st.webkitRequestFullscreen = undefined; } catch {}
+          document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+          return true;
+        })()`);
+        await sleep(150);
+        await ev(linPage.session, `(() => { const b = document.querySelector('.ctl-row button[aria-label="全屏"]'); if (b) b.click(); return !!b; })()`);
+        await waitFor(linPage.session, `document.querySelector('.stage').classList.contains('fs-css') && !!document.querySelector('.stage .fs-chat')`, { timeout: 4000, label: '进入页面内全屏' });
+        const g = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); const c = document.querySelector('.p-ctl').getBoundingClientRect(); const f = document.querySelector('.fs-chat').getBoundingClientRect(); const v = document.querySelector('video.w-video'); return { cls: st.className, pos: getComputedStyle(st).position, l: Math.round(r.left), t: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), vw: innerWidth, vh: innerHeight, ctlH: Math.round(c.height), chatW: Math.round(f.width), chatH: Math.round(f.height), bodyCls: document.body.classList.contains('watch-css-fs'), htmlOv: document.documentElement.style.overflow, playing: !v.paused, fsChat: !!document.querySelector('.fs-chat') }; })()`);
+        results.info.iosFsFallback = { geom: g };
+        check('B24', '无 Fullscreen API 时点全屏进入页面内全屏：stage fixed 铺满 844×390 视口、锁住页面滚动、出现全屏弹幕框', String(g.cls).includes('fs-css') && g.pos === 'fixed' && g.l === 0 && g.t === 0 && g.w === 844 && g.h === 390 && g.vw === 844 && g.vh === 390 && g.bodyCls === true && g.htmlOv === 'hidden' && g.fsChat === true, JSON.stringify(g));
+        check('B24', '页面内全屏沿用手机横屏压薄控制区：控制栏 ≤115、弹幕框 ≤250×36，视频继续播放', g.ctlH <= 115 && g.chatW <= 250 && g.chatH <= 36 && g.playing === true, JSON.stringify(g));
+        await shot(linPage.session, 'qa-13-ios-fs-fallback.png');
+        const tWake = nowMs();
+        await ev(linPage.session, `(() => { document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true })); return true; })()`);
+        await waitFor(linPage.session, `document.querySelector('.stage').classList.contains('fs-idle')`, { timeout: 9000, label: '页面内全屏控制栏自动隐藏' });
+        const hideAt = nowMs() - tWake;
+        await sleep(420);
+        const hid = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const c = document.querySelector('.p-ctl'); const t = document.querySelector('.p-top'); const f = document.querySelector('.fs-chat'); return { idle: st.classList.contains('fs-idle'), stillCss: st.classList.contains('fs-css'), ctl: +getComputedStyle(c).opacity, top: +getComputedStyle(t).opacity, chat: +getComputedStyle(f).opacity, playing: !document.querySelector('video.w-video').paused }; })()`);
+        results.info.iosFsFallback.hidden = { ...hid, hideAt };
+        check('B24', '页面内全屏无操作约 3.5s 同样自动隐藏控制栏/标题/弹幕框，视频继续播放', hideAt >= 3300 && hideAt <= 6000 && hid.idle === true && hid.stillCss === true && hid.ctl <= 0.05 && hid.top <= 0.05 && hid.chat <= 0.05 && hid.playing === true, `hideAt=${hideAt}ms ${JSON.stringify(hid)}`);
+        await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); (document.querySelector('video.w-video') || st).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch' })); return true; })()`);
+        await sleep(420);
+        await ev(linPage.session, `(() => { const b = document.querySelector('.ctl-row button[aria-label="退出全屏"]'); if (b) b.click(); return !!b; })()`);
+        await waitFor(linPage.session, `!document.querySelector('.stage').classList.contains('fs-css') && !document.querySelector('.fs-chat') && !document.body.classList.contains('watch-css-fs')`, { timeout: 4000, label: '退出页面内全屏' });
+        const after = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); return { fsCss: st.classList.contains('fs-css'), pos: getComputedStyle(st).position, bodyCls: document.body.classList.contains('watch-css-fs'), htmlOv: document.documentElement.style.overflow, fsChat: !!document.querySelector('.fs-chat'), chatInput: !!document.querySelector('.chat-f input'), playing: !document.querySelector('video.w-video').paused }; })()`);
+        results.info.iosFsFallback.after = after;
+        check('B24', '再点一次全屏按钮正常退出：移除页面内全屏样式与弹幕框、恢复页面滚动，视频仍播放', after.fsCss === false && after.pos === 'relative' && after.bodyCls === false && after.htmlOv === '' && after.fsChat === false && after.chatInput === true && after.playing === true, JSON.stringify(after));
+
+        // 另一类浏览器：Fullscreen API 存在但调用被拒绝（Promise reject）→ 同样自动降级
+        await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); st.requestFullscreen = () => Promise.reject(new Error('denied')); st.webkitRequestFullscreen = undefined; document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true })); return true; })()`);
+        await sleep(150);
+        await ev(linPage.session, `(() => { const b = document.querySelector('.ctl-row button[aria-label="全屏"]'); if (b) b.click(); return !!b; })()`);
+        await waitFor(linPage.session, `document.querySelector('.stage').classList.contains('fs-css') && !!document.querySelector('.stage .fs-chat')`, { timeout: 4000, label: '原生全屏被拒绝后降级为页面内全屏' });
+        const rej = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); return { fsCss: st.classList.contains('fs-css'), fsChat: !!document.querySelector('.fs-chat'), playing: !document.querySelector('video.w-video').paused }; })()`);
+        check('B24', 'Fullscreen API 存在但被拒绝（reject）时也自动降级为页面内全屏，绝不「点了没反应」', rej.fsCss === true && rej.fsChat === true && rej.playing === true, JSON.stringify(rej));
+        await ev(linPage.session, `(() => { const b = document.querySelector('.ctl-row button[aria-label="退出全屏"]'); if (b) b.click(); return !!b; })()`);
+        await waitFor(linPage.session, `!document.querySelector('.stage').classList.contains('fs-css') && !document.querySelector('.fs-chat')`, { timeout: 4000, label: '退出降级全屏' });
+      } finally {
+        await ev(linPage.session, `(() => {
+          const st = document.querySelector('.stage');
+          if (st) { try { delete st.requestFullscreen; } catch {} try { delete st.webkitRequestFullscreen; } catch {} }
+          document.body.classList.remove('watch-css-fs');
+          document.documentElement.style.overflow = '';
+          document.body.style.overflow = '';
+          document.body.style.overscrollBehavior = '';
+          return true;
+        })()`).catch(() => {});
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false }, linPage.session).catch(() => {});
+        await sleep(450);
+      }
+    });
+
     /* ---------- B17 返回书房与外层 UI / 页面健康度 ---------- */
     await group('B17', '返回书房：外层 UI 正常、全程无页面异常与非预期网络失败', async () => {
       await clickSel(linPage.session, '.backbtn');
