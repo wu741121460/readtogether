@@ -929,7 +929,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     };
   }, []);
 
-  // 页面内全屏兜底（iPhone Safari 无元素全屏 API）：锁住背景滚动、支持 Esc 退出；尝试锁横屏（不支持的浏览器自动忽略）
+  // 页面内全屏兜底（iPhone Safari 无元素全屏 API / 原生调用被拒绝）：锁住背景滚动、支持 Esc 退出、尝试锁横屏（不支持则忽略）；样式见 .stage.fs-css
   useEffect(() => {
     if (!cssFs) return;
     const html = document.documentElement;
