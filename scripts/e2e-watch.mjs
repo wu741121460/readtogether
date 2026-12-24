@@ -174,6 +174,37 @@ async function clickByText(session, sel, text) {
   if (!ok) throw new Error(`未找到文本为「${text}」的 ${sel}`);
   return ok;
 }
+// 模拟在播放画面上单击/双击（PointerEvent 为真实指针事件的简化替代，冒泡到 .stage 的 React 处理器）
+async function tapStage(session, { count = 1, gap = 90, nx = 0.5, ny = 0.5 } = {}) {
+  return ev(session, `(async () => {
+    const stage = document.querySelector('.stage');
+    const video = document.querySelector('video.w-video');
+    const r = stage.getBoundingClientRect();
+    const x = r.left + r.width * ${nx}, y = r.top + r.height * ${ny};
+    const fire = (type) => video.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 11, pointerType: 'mouse', button: 0, buttons: type === 'pointerdown' ? 1 : 0 }));
+    const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+    for (let i = 0; i < ${count}; i++) {
+      if (i) await sleep(${gap});
+      fire('pointerdown'); fire('pointerup');
+    }
+    return { x, y, w: r.width, h: r.height };
+  })()`);
+}
+// 模拟按空格键（先让焦点回到页面 body，排除输入框等干扰）
+async function pressSpace(session) {
+  return ev(session, `(() => {
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    const e = new KeyboardEvent('keydown', { key: ' ', code: 'Space', keyCode: 32, which: 32, bubbles: true, cancelable: true });
+    document.body.dispatchEvent(e);
+    document.body.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', keyCode: 32, which: 32, bubbles: true, cancelable: true }));
+    return { prevented: e.defaultPrevented };
+  })()`);
+}
+// 通过 CDP 发送真实键鼠级别的空格按键（会触发聚焦按钮的原生激活行为，用于验证不会叠加触发按钮 click）
+async function realSpace(session) {
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32, text: ' ', unmodifiedText: ' ' }, session);
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32 }, session);
+}
 
 async function main() {
   const profileDir = path.join(os.tmpdir(), 'rt-edge-watch-' + Date.now());
@@ -431,6 +462,106 @@ async function main() {
     await sleep(250);
     const volBack = await ev(lin.session, `(() => { const v = document.querySelector('video.w-video'); return { volume: +v.volume.toFixed(2), muted: v.muted, rangeVal: Number(document.querySelector('.ctl-row .vrange').value), label: document.querySelector('.vol .iconbtn').getAttribute('aria-label') }; })()`);
     check('点静音按钮：恢复上一次非零音量（35%）并解除静音', volBack.volume === 0.35 && volBack.muted === false && volBack.rangeVal === 35 && volBack.label === '静音', JSON.stringify(volBack));
+
+    /* ---------- 6.6 画面交互：单击播放/暂停、双击全屏/退出、空格播放/暂停、中央图标反馈 ---------- */
+    console.log('6.6) 画面交互：单击暂停/继续、双击全屏/退出（不误触暂停）、空格暂停/继续、中央大图标');
+    await waitFor(lin.session, `(() => { const v = document.querySelector('video.w-video'); return !v.paused && v.readyState >= 2; })()`, { timeout: 10000, label: '画面交互测试前林小溪在播' });
+    await waitFor(chen.session, `(() => { const v = document.querySelector('video.w-video'); return !v.paused && v.readyState >= 2; })()`, { timeout: 10000, label: '画面交互测试前陈默在播' });
+    const centerIdle = await ev(lin.session, `(() => { const c = document.querySelector('.p-center'); return { exists: !!c, shown: !!document.querySelector('.p-center.show') }; })()`);
+    check('播放中：屏幕中央不常驻播放图标', !centerIdle.shown, JSON.stringify(centerIdle));
+
+    await tapStage(lin.session, { count: 1 });
+    await sleep(360);
+    const pulsePause = await ev(lin.session, `(() => { const c = document.querySelector('.p-center'); const b = c && c.querySelector('.p-center-btn'); return { cls: c ? c.className : '', anim: b ? getComputedStyle(b).animationName : '', svg: !!(b && b.querySelector('svg')) }; })()`);
+    await waitFor(lin.session, `document.querySelector('video.w-video').paused`, { timeout: 8000, label: '单击画面后林小溪暂停' });
+    await waitFor(chen.session, `document.querySelector('video.w-video').paused`, { timeout: 8000, label: '单击画面后陈默同步暂停' });
+    const tapPauseSrv = await serverState(lin.session);
+    results.info.tapPause = { pulsePause, state: tapPauseSrv.state && { playing: tapPauseSrv.state.playing, position: tapPauseSrv.state.position } };
+    check('单击画面：切换为暂停且两端同步（服务端 playing=false）', tapPauseSrv.state?.playing === false, JSON.stringify(tapPauseSrv.state && { playing: tapPauseSrv.state.playing }));
+    check('单击暂停瞬间：中央弹出暂停图标脉冲动画（wvCenterPulse）', /pulse/.test(pulsePause.cls) && /pause/.test(pulsePause.cls) && pulsePause.anim.includes('wvCenterPulse') && pulsePause.svg, JSON.stringify(pulsePause));
+
+    await sleep(850);
+    const centerPaused = await ev(lin.session, `(() => {
+      const c = document.querySelector('.p-center'); const b = c && c.querySelector('.p-center-btn');
+      if (!c || !b) return null;
+      const rc = c.getBoundingClientRect(); const rb = b.getBoundingClientRect();
+      return {
+        cls: c.className, opacity: getComputedStyle(c).opacity, pe: getComputedStyle(c).pointerEvents,
+        w: Math.round(rb.width), h: Math.round(rb.height), radius: getComputedStyle(b).borderRadius,
+        anim: getComputedStyle(b).animationName, svg: !!b.querySelector('svg'),
+        cx: Math.round((rb.left + rb.width / 2) - (rc.left + rc.width / 2)),
+        cy: Math.round((rb.top + rb.height / 2) - (rc.top + rc.height / 2)),
+      };
+    })()`);
+    results.info.centerPaused = centerPaused;
+    check('暂停时：屏幕中央常驻圆形大播放图标（≥60px、居中、不拦截点击、入场动画）', !!centerPaused && /persistent/.test(centerPaused.cls) && centerPaused.opacity === '1' && centerPaused.pe === 'none' && centerPaused.w >= 60 && centerPaused.h >= 60 && centerPaused.svg && Math.abs(centerPaused.cx) <= 2 && Math.abs(centerPaused.cy) <= 2 && centerPaused.anim.includes('wvCenterIn'), JSON.stringify(centerPaused));
+    await shot(lin.session, '32f-watch-center-play.png');
+
+    await tapStage(lin.session, { count: 1 });
+    await sleep(360);
+    const pulsePlay = await ev(lin.session, `(() => { const c = document.querySelector('.p-center'); const b = c && c.querySelector('.p-center-btn'); return { cls: c ? c.className : '', anim: b ? getComputedStyle(b).animationName : '', svg: !!(b && b.querySelector('svg')) }; })()`);
+    await waitFor(lin.session, `!document.querySelector('video.w-video').paused`, { timeout: 8000, label: '再单击画面后林小溪继续' });
+    await waitFor(chen.session, `!document.querySelector('video.w-video').paused`, { timeout: 8000, label: '再单击画面后陈默同步继续' });
+    const tapPlaySrv = await serverState(lin.session);
+    results.info.tapPlay = { pulsePlay, state: tapPlaySrv.state && { playing: tapPlaySrv.state.playing } };
+    check('再单击画面：恢复播放且两端同步（服务端 playing=true）', tapPlaySrv.state?.playing === true, JSON.stringify(tapPlaySrv.state && { playing: tapPlaySrv.state.playing }));
+    check('恢复播放瞬间：中央弹出播放图标脉冲动画（wvCenterPulse）', /pulse/.test(pulsePlay.cls) && /play/.test(pulsePlay.cls) && pulsePlay.anim.includes('wvCenterPulse') && pulsePlay.svg, JSON.stringify(pulsePlay));
+
+    // 双击画面：全屏（不改变播放状态） → 再双击退出全屏
+    await tapStage(lin.session, { count: 2, gap: 90 });
+    await waitFor(lin.session, `(() => { const st = document.querySelector('.stage'); return !!document.fullscreenElement || st.classList.contains('fs-css'); })()`, { timeout: 4000, label: '双击进入全屏' });
+    await sleep(650);
+    const fsIn = await ev(lin.session, `(() => { const st = document.querySelector('.stage'); const v = document.querySelector('video.w-video'); return { native: document.fullscreenElement === st, css: st.classList.contains('fs-css'), playing: !v.paused, cls: st.className }; })()`);
+    const fsInSrv = await serverState(lin.session);
+    const chenFsIn = await vid(chen.session);
+    results.info.doubleClickFsIn = { fsIn, playing: fsInSrv.state?.playing, chenPaused: chenFsIn.paused };
+    check('双击画面：进入全屏（原生全屏或 .fs-css 兜底），且不会误触发播放/暂停（两端仍在播放）', (fsIn.native || fsIn.css) && fsIn.playing && fsInSrv.state?.playing === true && !chenFsIn.paused, JSON.stringify(fsIn));
+    await shot(lin.session, '32g-watch-fullscreen.png');
+
+    await tapStage(lin.session, { count: 2, gap: 90 });
+    await waitFor(lin.session, `(() => { const st = document.querySelector('.stage'); return !document.fullscreenElement && !st.classList.contains('fs-css'); })()`, { timeout: 4000, label: '再双击退出全屏' });
+    await sleep(650);
+    const fsOut = await ev(lin.session, `(() => { const st = document.querySelector('.stage'); const v = document.querySelector('video.w-video'); return { native: !!document.fullscreenElement, css: st.classList.contains('fs-css'), playing: !v.paused }; })()`);
+    const fsOutSrv = await serverState(lin.session);
+    results.info.doubleClickFsOut = { fsOut, playing: fsOutSrv.state?.playing };
+    check('再双击画面：退出全屏，播放状态不受影响', !fsOut.native && !fsOut.css && fsOut.playing && fsOutSrv.state?.playing === true, JSON.stringify(fsOut));
+
+    // 空格键：暂停 → 再按恢复
+    const spKey = await pressSpace(lin.session);
+    await sleep(160);
+    const spacePulse = await ev(lin.session, `(() => { const c = document.querySelector('.p-center'); const b = c && c.querySelector('.p-center-btn'); return { cls: c ? c.className : '', anim: b ? getComputedStyle(b).animationName : '', svg: !!(b && b.querySelector('svg')) }; })()`);
+    await waitFor(lin.session, `document.querySelector('video.w-video').paused`, { timeout: 8000, label: '空格后林小溪暂停' });
+    await waitFor(chen.session, `document.querySelector('video.w-video').paused`, { timeout: 8000, label: '空格后陈默同步暂停' });
+    const spSrv1 = await serverState(lin.session);
+    results.info.spacePause = { spKey, spacePulse, playing: spSrv1.state?.playing };
+    check('空格键：暂停播放且两端同步（keydown 被拦截处理，服务端 playing=false）', spKey.prevented && spSrv1.state?.playing === false, JSON.stringify({ spKey, playing: spSrv1.state?.playing }));
+    check('空格暂停瞬间：中央弹出暂停图标脉冲', /pulse/.test(spacePulse.cls) && /pause/.test(spacePulse.cls) && spacePulse.anim.includes('wvCenterPulse') && spacePulse.svg, JSON.stringify(spacePulse));
+    await sleep(850);
+    const centerPausedBySpace = await ev(lin.session, `(() => { const c = document.querySelector('.p-center'); return { cls: c ? c.className : '', shown: !!document.querySelector('.p-center.show.persistent') }; })()`);
+    check('空格暂停后：中央显示常驻播放图标', centerPausedBySpace.shown, JSON.stringify(centerPausedBySpace));
+
+    await pressSpace(lin.session);
+    await waitFor(lin.session, `!document.querySelector('video.w-video').paused`, { timeout: 8000, label: '再按空格后林小溪继续' });
+    await waitFor(chen.session, `!document.querySelector('video.w-video').paused`, { timeout: 8000, label: '再按空格后陈默同步继续' });
+    const spSrv2 = await serverState(lin.session);
+    check('再按空格：恢复播放且两端同步（服务端 playing=true）', spSrv2.state?.playing === true, JSON.stringify(spSrv2.state && { playing: spSrv2.state.playing }));
+
+    // 焦点停在控制栏「全屏」按钮上时按真实空格：只应切换播放/暂停一次，不能误触发按钮自身而不生效或叠加全屏
+    const focusFsBtn = await ev(lin.session, `(() => { const b = [...document.querySelectorAll('.ctl-row button')].find(x => /全屏/.test(x.title)); if (!b) return false; b.focus(); return document.activeElement === b; })()`);
+    await realSpace(lin.session);
+    await waitFor(lin.session, `document.querySelector('video.w-video').paused`, { timeout: 8000, label: '聚焦按钮时空格暂停' });
+    await waitFor(chen.session, `document.querySelector('video.w-video').paused`, { timeout: 8000, label: '聚焦按钮时空格暂停同步到陈默' });
+    await sleep(400);
+    const focusSpace = await ev(lin.session, `(() => { const st = document.querySelector('.stage'); return { fsNative: !!document.fullscreenElement, fsCss: st.classList.contains('fs-css'), paused: document.querySelector('video.w-video').paused, focusTitle: document.activeElement ? document.activeElement.title : '' }; })()`);
+    const focusSrv = await serverState(lin.session);
+    results.info.focusSpace = { focusFsBtn, focusSpace, playing: focusSrv.state?.playing };
+    check('聚焦控制栏按钮时按空格：仍只切换播放/暂停（两端暂停、不进入全屏、不触发按钮自身点击）', focusFsBtn && focusSpace.paused && focusSrv.state?.playing === false && !focusSpace.fsNative && !focusSpace.fsCss, JSON.stringify(focusSpace));
+    await realSpace(lin.session);
+    await waitFor(lin.session, `!document.querySelector('video.w-video').paused`, { timeout: 8000, label: '聚焦按钮时再按空格继续' });
+    await waitFor(chen.session, `!document.querySelector('video.w-video').paused`, { timeout: 8000, label: '聚焦按钮时再按空格继续同步到陈默' });
+    const focusSrv2 = await serverState(lin.session);
+    check('聚焦按钮时再按空格：恢复播放且两端同步', focusSrv2.state?.playing === true, JSON.stringify(focusSrv2.state && { playing: focusSrv2.state.playing }));
+    await ev(lin.session, `(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); })()`);
 
     /* ---------- 7. 拖动进度条 ---------- */
     console.log('7) 林小溪拖动进度条到约 55%，陈默端同步跳转');

@@ -207,6 +207,25 @@ const IcoRotate = () => <Svg size={15}><rect x="8" y="3.5" width="8.5" height="1
 const IcoVol = () => <Svg size={15}><path d="M4 9.5v5h3.5L12 18V6L7.5 9.5H4z" /><path d="M15.5 9.2a4 4 0 010 5.6M18 6.8a7.5 7.5 0 010 10.4" /></Svg>;
 const IcoVolLow = () => <Svg size={15}><path d="M4 9.5v5h3.5L12 18V6L7.5 9.5H4z" /><path d="M15.5 9.2a4 4 0 010 5.6" /></Svg>;
 const IcoMute = () => <Svg size={15}><path d="M4 9.5v5h3.5L12 18V6L7.5 9.5H4z" /><path d="M16 9.5l4.5 5M20.5 9.5l-4.5 5" /></Svg>;
+// 屏幕中央的大号播放/暂停/重播图标（参考主流视频网站：暂停时常驻，点击/双击/空格切换时弹出缩放动画）
+const IcoCenterPlay = () => (
+  <svg width="36" height="36" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path d="M8.4 5.3v13.4c0 .8.9 1.3 1.6.9l10.2-6.7c.6-.4.6-1.3 0-1.7L10 4.4c-.7-.4-1.6.1-1.6.9z" fill="currentColor" />
+  </svg>
+);
+const IcoCenterPause = () => (
+  <svg width="36" height="36" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <rect x="6.4" y="5" width="4.2" height="14" rx="1.3" fill="currentColor" />
+    <rect x="13.4" y="5" width="4.2" height="14" rx="1.3" fill="currentColor" />
+  </svg>
+);
+const IcoCenterReplay = () => (
+  <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M4.6 12a7.4 7.4 0 1 0 2.2-5.2" />
+    <path d="M4.6 5.4v4.1h4.1" />
+    <path d="M10.6 9.4l4.6 2.6-4.6 2.6V9.4z" fill="currentColor" stroke="none" />
+  </svg>
+);
 
 /* ============================== 页面 ============================== */
 
@@ -295,6 +314,14 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const mediaErrorRef = useRef('');
   mediaErrorRef.current = mediaError;
   const [ended, setEnded] = useState(false);
+  // 屏幕中央播放/暂停反馈：pulse 仅在切换瞬间显示（带缩放动画）；常驻态由暂停/结束状态推导
+  const [centerPulse, setCenterPulse] = useState<{ kind: 'play' | 'pause' | 'replay'; n: number } | null>(null);
+  const centerPulseTimerRef = useRef<number | undefined>(undefined);
+  // 单击播放/暂停、双击全屏/退出（参考 B 站网页端）：单击延迟 300ms 合并双击，避免双击时误触发播放暂停
+  const tapDownRef = useRef<{ id: number; x: number; y: number; t: number } | null>(null);
+  const tapPendingRef = useRef<{ timer: number; x: number; y: number } | null>(null);
+  const lastTapRef = useRef<{ t: number; x: number; y: number } | null>(null);
+  const fullscreenRef = useRef<() => void>(() => {});
   const [muted, setMuted] = useState(false);
   const [mutedByPolicy, setMutedByPolicy] = useState(false);
   // 音量 0~1（本地偏好，不影响对方；静音单独记录，取消静音时恢复上一次非零音量）
@@ -1061,6 +1088,136 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     }
   }, [control, dur, ended, expectedOf, resetPlaybackRate, toast, tryPlay]);
 
+  /* ------------------------------ 屏幕单击 / 空格 → 播放暂停；双击 → 全屏 ------------------------------ */
+
+  // 舞台上的控件、菜单与浮层区域不参与「点击画面暂停 / 双击全屏」
+  const isStageControlTarget = (target: EventTarget | null): boolean => {
+    const el = target as Element | null;
+    if (!el || typeof el.closest !== 'function') return false;
+    return !!el.closest('.p-ctl, .p-top, .p-idle, .w-loading, .w-stall, .w-error, .w-unmute, .p-center, button, input, textarea, select, a, label, [role="slider"], [role="menu"], [contenteditable="true"]');
+  };
+
+  const centerPulseFor = useCallback((kind: 'play' | 'pause' | 'replay') => {
+    window.clearTimeout(centerPulseTimerRef.current);
+    setCenterPulse({ kind, n: Date.now() });
+    centerPulseTimerRef.current = window.setTimeout(() => setCenterPulse(null), 720);
+  }, []);
+
+  // 本端主动切换播放时给中央图标一个缩放反馈（对方操作同步过来时不闪烁，避免抢画面）
+  const toggleWithFeedback = useCallback(() => {
+    const s = watchRef.current;
+    if (!s) return;
+    const replay = ended || (!s.playing && dur > 0 && s.position >= dur - 0.5);
+    centerPulseFor(replay ? 'replay' : s.playing ? 'pause' : 'play');
+    setSpdOpen(false);
+    togglePlay();
+    fsWakeRef.current();
+  }, [centerPulseFor, dur, ended, togglePlay]);
+
+  // 与 B 站网页端一致：单击画面切换播放/暂停（延迟 300ms 以区分双击）；双击画面切换全屏/退出全屏
+  const registerStageTap = useCallback((x: number, y: number) => {
+    const now = performance.now();
+    const prev = lastTapRef.current;
+    if (prev && now - prev.t <= 300 && Math.hypot(x - prev.x, y - prev.y) <= 56) {
+      const p = tapPendingRef.current;
+      if (p) {
+        // 双击：取消第一次单击的延迟，改为切换全屏/退出全屏（不改变播放状态）
+        window.clearTimeout(p.timer);
+        tapPendingRef.current = null;
+        lastTapRef.current = null;
+        setSpdOpen(false);
+        fullscreenRef.current();
+        fsWakeRef.current();
+        return;
+      }
+    }
+    const pending = tapPendingRef.current;
+    if (pending) {
+      // 与上一次点击相距较远或超时：上一次按单击立即生效，再为本次重新计时
+      window.clearTimeout(pending.timer);
+      tapPendingRef.current = null;
+      lastTapRef.current = null;
+      toggleWithFeedback();
+    }
+    lastTapRef.current = { t: now, x, y };
+    const timer = window.setTimeout(() => {
+      tapPendingRef.current = null;
+      lastTapRef.current = null;
+      toggleWithFeedback();
+    }, 300);
+    tapPendingRef.current = { timer, x, y };
+  }, [toggleWithFeedback]);
+
+  const onStagePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!watchRef.current) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (isStageControlTarget(e.target)) {
+      tapDownRef.current = null;
+      return;
+    }
+    tapDownRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() };
+  };
+  const onStagePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const d = tapDownRef.current;
+    if (!d || d.id !== e.pointerId) return;
+    tapDownRef.current = null;
+    if (!watchRef.current) return;
+    if (performance.now() - d.t > 700) return;
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 14) return;
+    if (isStageControlTarget(e.target)) return;
+    registerStageTap(e.clientX, e.clientY);
+  };
+  const onStagePointerCancel = () => {
+    tapDownRef.current = null;
+  };
+
+  useEffect(
+    () => () => {
+      window.clearTimeout(centerPulseTimerRef.current);
+      if (tapPendingRef.current) window.clearTimeout(tapPendingRef.current.timer);
+    },
+    [],
+  );
+
+  // 空格键切换播放/暂停：输入框/文本域/倍速菜单与播放器外的交互控件不拦截
+  useEffect(() => {
+    let handled = false;
+    const isSpace = (e: KeyboardEvent) => e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isSpace(e)) return;
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target as Element | null;
+      if (t && typeof t.closest === 'function') {
+        if (t.closest('input, textarea, select, [contenteditable="true"], .spd-menu')) return;
+        const inPlayer = !!t.closest('.w-player');
+        const isRoot = t === document.body || t === document.documentElement;
+        if (!inPlayer && !isRoot) return;
+      }
+      if (!watchRef.current) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      handled = true;
+      toggleWithFeedback();
+    };
+    // 阻止聚焦在按钮上时空格 keyup 触发按钮自身的 click（避免与播放切换叠加成两次操作）
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (!handled || !isSpace(e)) return;
+      handled = false;
+      e.preventDefault();
+    };
+    const onBlur = () => {
+      handled = false;
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [toggleWithFeedback]);
+
   const seekTo = useCallback(
     (t: number) => {
       const s = watchRef.current;
@@ -1260,6 +1417,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       if (!document.fullscreenElement && !d.webkitFullscreenElement && !cssFsRef.current) setCssFs(true);
     }, 450);
   }, []);
+  fullscreenRef.current = toggleFullscreen;
 
   // 手动「旋转屏幕」按钮：
   // 1) 能原生全屏且支持 screen.orientation.lock：尝试真正的系统级横屏旋转（视口本身变成 844×390，等同于把手机横过来）；
@@ -1912,6 +2070,12 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
             : 'ok';
   // 服务端记录停在结尾附近即视为「已播完」：对端播放器本地 video 不会触发 ended，仍需与播完端保持一致文案
   const atEnd = !!watch && !watch.playing && dur > 0 && watch.position >= dur - 0.6;
+  // 中央常驻播放/重播图标：暂停且非加载/缓冲/出错时显示；播放中仅在切换瞬间显示脉冲反馈
+  const centerPersistent: 'play' | 'replay' | null =
+    watch && !isPlaying && !mediaError && !mediaLoading && !stallSlow && !buffering && !inStall
+      ? (ended || atEnd ? 'replay' : 'play')
+      : null;
+  const centerKind = centerPulse?.kind || centerPersistent;
   const chipText = !watch
     ? ''
     : !watch.playing
@@ -2127,6 +2291,9 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
             ref={stageRef}
             data-rot={rotFs ? '1' : sysRot ? 'sys' : '0'}
             data-land={fsLand ? '1' : '0'}
+            onPointerDown={onStagePointerDown}
+            onPointerUp={onStagePointerUp}
+            onPointerCancel={onStagePointerCancel}
           >
             <video
               ref={videoRef}
@@ -2354,6 +2521,17 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
             </div>
 
             <div className="danmu-layer" ref={danmuLayerRef} aria-hidden="true" />
+            {watch && centerKind ? (
+              <div
+                className={`p-center${centerPulse ? ' show pulse' : ' show persistent'}${centerPulse ? ` ${centerPulse.kind}` : ''}`}
+                key={centerPulse ? `pulse-${centerPulse.n}` : `idle-${centerKind}`}
+                aria-hidden="true"
+              >
+                <span className="p-center-btn">
+                  {centerKind === 'pause' ? <IcoCenterPause /> : centerKind === 'replay' ? <IcoCenterReplay /> : <IcoCenterPlay />}
+                </span>
+              </div>
+            ) : null}
 
           </div>
 
