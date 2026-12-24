@@ -1136,7 +1136,7 @@ img { -webkit-user-drag: none; }
 }
 body.watch-css-fs { overflow: hidden; overscroll-behavior: none; }
 body.watch-css-fs #snack { z-index: 10001; }
-/* 伪横屏（竖屏状态下点全屏）：整个舞台顺时针旋转 90° 铺满竖屏视口 —— 宽=视口高、高=视口宽，旋转后恰好盖住整块屏幕；
+/* 手动「旋转屏幕」：竖屏下把整个舞台顺时针旋转 90° 铺满整屏 —— 宽=视口高、高=视口宽，旋转后恰好盖住整块屏幕；
    把手机横过来就是标准横屏全屏。--fs-rw / --fs-rh 由 JS 按视口实测值写入（兼容 iOS 地址栏伸缩）；!important 用于压过原生全屏 UA 样式 */
 .watch-view .stage.fs-rot {
   position: fixed !important;
@@ -1158,6 +1158,9 @@ body.watch-css-fs #snack { z-index: 10001; }
   overscroll-behavior: contain;
   touch-action: manipulation;
 }
+/* 旋转后的画面按 cover 铺满整屏，不留黑边 */
+.watch-view .stage.fs-rot .w-video { object-fit: cover; }
+.watch-view .iconbtn.rotbtn.on { background: rgba(255, 255, 255, 0.2); color: #ffe2cf; }
 
 /* 全屏弹幕输入：收在底部控制区里、进度条正上方，与控制栏一起自动淡出；默认半透明不抢画面，悬浮/聚焦变清晰 */
 .watch-view .fs-chat {
@@ -1202,8 +1205,6 @@ body.watch-css-fs #snack { z-index: 10001; }
 }
 .watch-view .fs-chat button:hover { background: #fff3e8; }
 .watch-view .w-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; z-index: 1; transition: opacity 0.3s ease; }
-/* 全屏「铺满」模式：按屏幕比例裁掉少量边缘，铺满整块屏幕不留黑边（控制栏可一键切回「适应」看完整画面） */
-.watch-view .stage.fs-cover .w-video { object-fit: cover; }
 .watch-view .p-scrim { position: absolute; inset: 0; z-index: 2; pointer-events: none; background: linear-gradient(180deg, rgba(6, 6, 8, 0.55) 0%, rgba(6, 6, 8, 0.06) 26%, rgba(6, 6, 8, 0.02) 58%, rgba(6, 6, 8, 0.86) 100%); transition: opacity 0.25s ease; }
 .watch-view .stage.idle .p-scrim { background: linear-gradient(180deg, rgba(6, 6, 8, 0.35) 0%, rgba(6, 6, 8, 0.1) 40%, rgba(6, 6, 8, 0.8) 100%); }
 .watch-view .p-top { position: absolute; left: 0; right: 0; top: 0; padding: 14px 16px; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; z-index: 4; color: #fff; transition: opacity 0.25s ease; }
@@ -1309,8 +1310,8 @@ body.watch-css-fs #snack { z-index: 10001; }
   padding-left: calc(16px + env(safe-area-inset-left, 0px));
   padding-right: calc(16px + env(safe-area-inset-right, 0px));
 }
-/* 伪横屏下：旋转后的本地坐标里「左」= 手机顶部（刘海侧）、「右」= 手机底部（Home 条侧），安全区按此换算；
-   同时显式给一份手机横屏全屏的紧凑控制区（旋转时视口仍是竖屏，横屏矮屏媒体查询不会命中） */
+/* 旋转后：本地坐标的「左」= 手机顶部（刘海侧）、「右」= 手机底部（Home 条侧），安全区按此换算；
+   同时显式给一份横屏紧凑控制区（旋转时视口仍是竖屏，下面的横屏矮屏媒体查询不会命中） */
 .watch-view .stage.fs-rot .p-top {
   padding: 8px calc(12px + env(safe-area-inset-bottom, 0px)) 8px calc(12px + env(safe-area-inset-top, 0px));
 }
@@ -1326,8 +1327,7 @@ body.watch-css-fs #snack { z-index: 10001; }
 .watch-view .stage.fs-rot .bar { height: 20px; }
 .watch-view .stage.fs-rot .iconbtn { width: 28px; height: 28px; border-radius: 8px; }
 .watch-view .stage.fs-rot .vol .iconbtn { width: 28px; }
-.watch-view .stage.fs-rot .spdbtn,
-.watch-view .stage.fs-rot .fitbtn { height: 28px; min-width: 40px; padding: 0 7px; }
+.watch-view .stage.fs-rot .spdbtn { height: 28px; min-width: 40px; padding: 0 7px; }
 .watch-view .stage.fs-rot .vrange { width: 56px; }
 .watch-view .stage.fs-rot .spd-menu { bottom: calc(100% + 1px); }
 .watch-view .stage.fs-rot .fs-chat { width: 248px; max-width: calc(var(--fs-rw, 100vh) - 48px); margin-bottom: 3px; padding: 3px 4px 3px 12px; }
@@ -1366,11 +1366,6 @@ body.watch-css-fs #snack { z-index: 10001; }
 .watch-view .spdbtn:hover { background: rgba(255, 255, 255, 0.16); }
 .watch-view .spdbtn.on { background: rgba(255, 255, 255, 0.2); color: #ffe2cf; }
 .watch-view .spdbtn:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.9); outline-offset: 2px; }
-/* 全屏画面比例切换（铺满 / 适应），与倍速按钮同款胶囊文字按钮 */
-.watch-view .fitbtn { height: 34px; min-width: 44px; padding: 0 9px; border-radius: 10px; border: 0; background: transparent; color: #fff; font: 600 12px/1 var(--sans); font-family: inherit; letter-spacing: 0.02em; cursor: pointer; flex: none; white-space: nowrap; transition: background 0.15s, color 0.15s; }
-.watch-view .fitbtn:hover { background: rgba(255, 255, 255, 0.16); }
-.watch-view .fitbtn.on { background: rgba(255, 255, 255, 0.2); color: #ffe2cf; }
-.watch-view .fitbtn:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.9); outline-offset: 2px; }
 .watch-view .vol { display: flex; align-items: center; gap: 2px; flex: none; }
 .watch-view .vol .iconbtn { width: 32px; }
 .watch-view .vrange { -webkit-appearance: none; appearance: none; width: 64px; height: 18px; margin: 0 2px 0 0; background: transparent; cursor: pointer; outline: none; flex: none; --v: 100%; }
@@ -1534,7 +1529,7 @@ body.watch-css-fs #snack { z-index: 10001; }
 /* ---------- 轻提示 ---------- */
 #snack { position: fixed; left: 50%; top: 62px; transform: translate(-50%, -8px); background: rgba(43, 38, 34, 0.93); color: #fbf6ec; font-size: 12.5px; padding: 9px 17px; border-radius: 999px; box-shadow: 0 12px 30px rgba(40, 25, 10, 0.28); opacity: 0; pointer-events: none; transition: opacity 0.2s ease, transform 0.2s ease; z-index: 99; max-width: calc(100vw - 32px); text-align: center; line-height: 1.45; }
 #snack.on { opacity: 1; transform: translate(-50%, 0); }
-/* 伪横屏下全局轻提示同样转 90°：贴在横屏顶部（= 竖屏右侧）居中，与旋转后的画面方向一致 */
+/* 旋转 90° 期间全局轻提示同样转 90°：贴在横屏顶部（= 竖屏右侧）居中，与旋转后的画面方向一致 */
 body.watch-fs-rot #snack { left: auto; right: calc(12px + env(safe-area-inset-bottom, 0px)); top: 50%; max-width: min(360px, calc(100vh - 96px)); transform: translateY(-50%) rotate(90deg); }
 body.watch-fs-rot #snack.on { transform: translateY(-50%) rotate(90deg); }
 

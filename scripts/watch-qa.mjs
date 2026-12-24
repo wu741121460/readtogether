@@ -1611,8 +1611,8 @@ if (!fs.existsSync(EDGE)) {
       }
     });
 
-    /* ---------- B25 竖屏全屏自动旋转 90°（系统锁旋转 / iPhone 无元素全屏） ---------- */
-    await group('B25', '竖屏（390×844，系统锁旋转 + 无元素全屏 API）点全屏：画面自动旋转 90° 铺满整屏不留黑边；可切铺满/适应、进度条可拖；设备真变横屏自动取消旋转；退出全屏恢复竖屏', async () => {
+    /* ---------- B25 手动「旋转屏幕」按钮（竖屏点一下旋转 90° 铺满，再点转回；不自动旋转） ---------- */
+    await group('B25', '手动「旋转屏幕」按钮：竖屏（390×844，无元素全屏 API）点全屏保持竖屏不再自动旋转；点旋转按钮才顺时针转 90° 铺满整屏（cover 无黑边、可拖进度条），再点转回竖屏；退出全屏/设备真横屏自动复位；横屏视口不显示按钮', async () => {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, linPage.session);
       await sleep(420);
       const needRestartR = await ev(linPage.session, `(() => { const v = document.querySelector('video.w-video'); return !v || v.ended || !(v.duration > 0) || v.duration - v.currentTime < 24; })()`);
@@ -1625,7 +1625,7 @@ if (!fs.existsSync(EDGE)) {
       }
       try {
         await ev(linPage.session, `(() => {
-          try { localStorage.removeItem('rt_watch_fit'); localStorage.removeItem('rt_watch_fit_tip'); } catch {}
+          try { localStorage.removeItem('rt_watch_rot_tip'); } catch {}
           const st = document.querySelector('.stage');
           try { st.requestFullscreen = undefined; } catch {}
           try { st.webkitRequestFullscreen = undefined; } catch {}
@@ -1633,11 +1633,23 @@ if (!fs.existsSync(EDGE)) {
           return true;
         })()`);
         await sleep(140);
-        const pre = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); const v = document.querySelector('video.w-video'); return { vw: innerWidth, vh: innerHeight, w: Math.round(r.width), h: Math.round(r.height), natW: v.videoWidth, natH: v.videoHeight, cls: st.className }; })()`);
-        check('B25', '竖屏 390×844、横向视频（宽>高），进入全屏前舞台仍是 16:9 竖屏页面内布局（不旋转）', pre.vw === 390 && pre.vh === 844 && pre.natW > pre.natH && pre.natW > 0 && pre.w <= 390 && !String(pre.cls).includes('fs-rot'), JSON.stringify(pre));
+        const pre = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); const v = document.querySelector('video.w-video'); const rb = document.querySelector('.ctl-row button[aria-label="旋转屏幕"]'); return { vw: innerWidth, vh: innerHeight, w: Math.round(r.width), h: Math.round(r.height), pos: getComputedStyle(st).position, cls: st.className, rot: st.dataset.rot, btn: !!rb, pressed: rb ? rb.getAttribute('aria-pressed') : null, svg: rb ? !!rb.querySelector('svg') : false, tr: getComputedStyle(st).transform }; })()`);
+        check('B25', '竖屏页面内出现「旋转屏幕」按钮（带图标、未按下）；旋转前舞台为普通 16:9 页面布局', pre.vw === 390 && pre.vh === 844 && pre.btn === true && pre.pressed === 'false' && pre.svg === true && pre.rot === '0' && pre.pos === 'relative' && !String(pre.cls).includes('fs-rot') && pre.tr === 'none' && pre.w <= 390 && pre.h < 300, JSON.stringify(pre));
+
+        // 点全屏：应保持竖屏全屏（不自动旋转）——验证本次自动旋转更新已回退
         await ev(linPage.session, `(() => { const b = document.querySelector('.ctl-row button[aria-label="全屏"]'); if (b) b.click(); return !!b; })()`);
-        await waitFor(linPage.session, `(() => { const st = document.querySelector('.stage'); return st.classList.contains('fs-css') && st.classList.contains('fs-rot'); })()`, { timeout: 4000, label: '进入竖屏旋转全屏' });
+        await waitFor(linPage.session, `(() => { const st = document.querySelector('.stage'); return st.classList.contains('fs-css') && !!document.querySelector('.fs-chat'); })()`, { timeout: 4000, label: '进入页面内全屏' });
+        await sleep(900); // 留足时间确认不会自己转起来
+        const up = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); const v = document.querySelector('video.w-video'); const rb = document.querySelector('.ctl-row .rotbtn'); return { cls: st.className, rot: st.dataset.rot, l: Math.round(r.left), t: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), ow: st.offsetWidth, oh: st.offsetHeight, tr: getComputedStyle(st).transform, fit: getComputedStyle(v).objectFit, btn: rb ? rb.getAttribute('aria-label') : '', pressed: rb ? rb.getAttribute('aria-pressed') : null, bodyRot: document.body.classList.contains('watch-fs-rot') }; })()`);
+        results.info.rotBtn = { up };
+        check('B25', '竖屏点全屏后保持竖屏全屏、不自动旋转：舞台正放铺满 390×844（本地 390×844、transform none、视频 contain），旋转按钮仍在且显示「旋转屏幕」', String(up.cls).includes('fs-css') && !String(up.cls).includes('fs-rot') && up.rot === '0' && up.l === 0 && up.t === 0 && up.w === 390 && up.h === 844 && up.ow === 390 && up.oh === 844 && up.tr === 'none' && up.fit === 'contain' && up.btn === '旋转屏幕' && up.pressed === 'false' && up.bodyRot === false, JSON.stringify(up));
+
+        // 点旋转按钮 → 顺时针转 90° 铺满整屏
+        await ev(linPage.session, `(() => { document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true })); return true; })()`);
         await sleep(280);
+        await ev(linPage.session, `(() => { const b = document.querySelector('.ctl-row .rotbtn'); if (b) b.click(); return !!b; })()`);
+        await waitFor(linPage.session, `(() => { const st = document.querySelector('.stage'); return st.classList.contains('fs-rot') && st.dataset.rot === '1'; })()`, { timeout: 3000, label: '点旋转按钮进入旋转全屏' });
+        await sleep(300);
         const g = await ev(linPage.session, `(() => {
           const st = document.querySelector('.stage');
           const r = st.getBoundingClientRect(); const cs = getComputedStyle(st);
@@ -1646,7 +1658,7 @@ if (!fs.existsSync(EDGE)) {
           const c = document.querySelector('.p-ctl'); const cr = c.getBoundingClientRect();
           const f = document.querySelector('.fs-chat'); const fr = f ? f.getBoundingClientRect() : null;
           const sn = document.getElementById('snack');
-          const btn = document.querySelector('.fitbtn');
+          const rb = document.querySelector('.ctl-row .rotbtn');
           return {
             cls: st.className, tr: cs.transform, ow: st.offsetWidth, oh: st.offsetHeight,
             l: Math.round(r.left), t: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height),
@@ -1657,29 +1669,18 @@ if (!fs.existsSync(EDGE)) {
             bar: { ow: b.offsetWidth, oh: b.offsetHeight, w: Math.round(br.width), h: Math.round(br.height), l: Math.round(br.left), t: Math.round(br.top) },
             ctl: { ow: c.offsetWidth, oh: c.offsetHeight, w: Math.round(cr.width), h: Math.round(cr.height), l: Math.round(cr.left), r: Math.round(cr.right), t: Math.round(cr.top), b: Math.round(cr.bottom) },
             chat: f ? { ow: f.offsetWidth, oh: f.offsetHeight, w: Math.round(fr.width), h: Math.round(fr.height) } : null,
-            btn: btn ? btn.textContent.trim() : '',
-            snackOn: !!sn && sn.classList.contains('on'), snackTr: sn ? getComputedStyle(sn).transform : '',
+            btn: rb ? rb.getAttribute('aria-label') : '', pressed: rb ? rb.getAttribute('aria-pressed') : null,
+            snackOn: !!sn && sn.classList.contains('on'), snackTxt: sn ? sn.innerText : '', snackTr: sn ? getComputedStyle(sn).transform : '',
           };
         })()`);
-        results.info.rotFs = { enter: g };
+        results.info.rotBtn.enter = g;
         const is90 = (tr) => { const m = String(tr).match(/matrix\(([^)]+)\)/); if (!m) return false; const [a, b] = m[1].split(',').map(Number); return Math.abs(a) < 0.01 && Math.abs(b - 1) < 0.01; };
-        check('B25', '点全屏后舞台顺时针旋转 90° 并铺满整个竖屏：视觉矩形恰为 0,0,390,844，元素本地尺寸 844×390（宽高对调）、transform 为 90° 旋转', String(g.cls).includes('fs-css') && String(g.cls).includes('fs-rot') && is90(g.tr) && g.ow === 844 && g.oh === 390 && g.l === 0 && g.t === 0 && g.w === 390 && g.h === 844 && g.vw === 390 && g.vh === 844 && g.bodyRot === true && g.htmlOv === 'hidden' && g.playing === true, JSON.stringify(g));
-        check('B25', '默认「铺满」：视频 object-fit: cover 且铺满旋转后的整个舞台（视觉 390×844 无黑边）；首次进入的轻提示也转 90° 贴合横屏方向', g.fit === 'cover' && String(g.cls).includes('fs-cover') && g.vnat[0] > g.vnat[1] && g.vl === 0 && g.vt === 0 && g.vW === 390 && g.vH === 844 && g.snackOn === true && is90(g.snackTr) && g.btn === '铺满', JSON.stringify({ fit: g.fit, vl: g.vl, vt: g.vt, vW: g.vW, vH: g.vH, snackOn: g.snackOn, snackTr: g.snackTr, btn: g.btn }));
-        // 旋转后在视觉坐标系里：控制栏（横屏底部 = 视觉左缘 0..~110）、进度条（视觉上的竖条，高≈本地宽 ~820）、弹幕框在进度条上方（更靠右）
-        check('B25', '旋转后仍按横屏布局：进度条本地宽约 820（视觉上竖向）、控制栏贴横屏底部（视觉左缘、通长 844 高）且为紧凑高度，全屏弹幕框 248 宽保留', g.bar.ow >= 760 && g.bar.oh <= 22 && g.bar.w <= 24 && Math.abs(g.bar.h - g.bar.ow) <= 3 && g.ctl.ow === 844 && g.ctl.l === 0 && g.ctl.t === 0 && g.ctl.b === 844 && g.ctl.oh <= 120 && g.chat && g.chat.ow === 248 && g.chat.w <= 40 && g.chat.h === 248, JSON.stringify({ bar: g.bar, ctl: g.ctl, chat: g.chat }));
-        await shot(linPage.session, 'qa-14-rot-fs.png');
+        check('B25', '点旋转按钮后顺时针旋转 90° 铺满整屏：视觉矩形恰为 0,0,390,844，元素本地尺寸 844×390（宽高对调）、transform 为 90° 旋转，按钮变为「转回竖屏方向」已按下', String(g.cls).includes('fs-rot') && is90(g.tr) && g.ow === 844 && g.oh === 390 && g.l === 0 && g.t === 0 && g.w === 390 && g.h === 844 && g.vw === 390 && g.vh === 844 && g.bodyRot === true && g.htmlOv === 'hidden' && g.playing === true && g.btn === '转回竖屏方向' && g.pressed === 'true', JSON.stringify(g));
+        check('B25', '旋转后按 cover 铺满不留黑边：视频 object-fit: cover 且视觉铺满 390×844；首次旋转的操作提示可见且转 90° 贴合横屏方向', g.fit === 'cover' && g.vnat[0] > g.vnat[1] && g.vl === 0 && g.vt === 0 && g.vW === 390 && g.vH === 844 && g.snackOn === true && /已旋转为横屏全屏/.test(g.snackTxt) && is90(g.snackTr), JSON.stringify({ fit: g.fit, vl: g.vl, vt: g.vt, vW: g.vW, vH: g.vH, snackOn: g.snackOn, snackTxt: g.snackTxt, snackTr: g.snackTr }));
+        check('B25', '旋转后仍按横屏紧凑布局：进度条视觉上竖向（本地宽约 820）、控制栏贴横屏底部通长 844 高 ≤120、全屏弹幕框 248×34 保留', g.bar.ow >= 760 && g.bar.oh <= 22 && g.bar.w <= 24 && Math.abs(g.bar.h - g.bar.ow) <= 3 && g.ctl.ow === 844 && g.ctl.l === 0 && g.ctl.t === 0 && g.ctl.b === 844 && g.ctl.oh <= 120 && g.chat && g.chat.ow === 248 && g.chat.w <= 40 && g.chat.h === 248, JSON.stringify({ bar: g.bar, ctl: g.ctl, chat: g.chat }));
+        await shot(linPage.session, 'qa-14-rotate-btn-fs.png');
 
-        // 铺满 ↔ 适应 切换
-        await clickSel(linPage.session, '.fitbtn');
-        await sleep(280);
-        const f1 = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const v = document.querySelector('video.w-video'); const b = document.querySelector('.fitbtn'); return { fit: getComputedStyle(v).objectFit, cover: st.classList.contains('fs-cover'), rot: st.classList.contains('fs-rot'), btn: b ? b.textContent.trim() : '', ls: localStorage.getItem('rt_watch_fit') }; })()`);
-        check('B25', '点「铺满」切到「适应」：object-fit 变 contain（完整画面不被裁切）、记住选择、仍保持旋转全屏', f1.fit === 'contain' && f1.cover === false && f1.rot === true && f1.btn === '适应' && f1.ls === 'contain', JSON.stringify(f1));
-        await clickSel(linPage.session, '.fitbtn');
-        await sleep(280);
-        const f2 = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const v = document.querySelector('video.w-video'); const b = document.querySelector('.fitbtn'); return { fit: getComputedStyle(v).objectFit, cover: st.classList.contains('fs-cover'), btn: b ? b.textContent.trim() : '', ls: localStorage.getItem('rt_watch_fit') }; })()`);
-        check('B25', '再点一次切回「铺满」：object-fit 恢复 cover 并记住选择', f2.fit === 'cover' && f2.cover === true && f2.btn === '铺满' && f2.ls === 'cover', JSON.stringify(f2));
-
-        // 旋转状态下拖进度条：用真实鼠标输入事件在「视觉竖向」进度条上从 25% 拖到 60%（验证按旋转后的坐标轴换算，而不是误用 clientX）
+        // 旋转状态下拖进度条：真实鼠标输入在视觉竖向进度条 60% 处拖动（验证按旋转后的坐标轴换算）
         await ev(linPage.session, `(() => { document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true })); return true; })()`);
         await sleep(320);
         const br = await ev(linPage.session, `(() => { const b = document.querySelector('.bar'); const r = b.getBoundingClientRect(); const v = document.querySelector('video.w-video'); return { l: r.left, t: r.top, w: r.width, h: r.height, dur: v.duration, ct: v.currentTime, idle: document.querySelector('.stage').classList.contains('fs-idle') }; })()`);
@@ -1696,36 +1697,52 @@ if (!fs.existsSync(EDGE)) {
         await sleep(700);
         const stAfterDrag = await serverState();
         const target = br.dur * 0.6;
-        results.info.rotFs.drag = { dur: br.dur, before: br.ct, target, pos: stAfterDrag?.position, idle: br.idle, barW: br.w };
+        results.info.rotBtn.drag = { dur: br.dur, before: br.ct, target, pos: stAfterDrag?.position, idle: br.idle, barW: br.w };
         check('B25', '旋转后拖进度条方向正确：在视觉竖向进度条 60% 处拖动 → 两端同步跳到全片约 60%（±3.5s）；拖动前控制栏被唤醒', br.idle === false && Math.abs(stAfterDrag.position - target) <= 3.5, `dur=${br.dur?.toFixed?.(1)} target=${target.toFixed(1)} pos=${stAfterDrag?.position?.toFixed?.(1)} idle=${br.idle}`);
 
-        // 退出全屏：恢复竖屏显示
+        // 再点一次旋转按钮 → 转回竖屏（仍在全屏）
+        await ev(linPage.session, `(() => { document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true })); return true; })()`);
+        await sleep(300);
+        await ev(linPage.session, `(() => { const b = document.querySelector('.ctl-row .rotbtn'); if (b) b.click(); return !!b; })()`);
+        await waitFor(linPage.session, `(() => { const st = document.querySelector('.stage'); return st.classList.contains('fs-css') && !st.classList.contains('fs-rot') && st.dataset.rot === '0'; })()`, { timeout: 3000, label: '再点旋转按钮转回竖屏' });
+        await sleep(300);
+        const backUp = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); const v = document.querySelector('video.w-video'); const rb = document.querySelector('.ctl-row .rotbtn'); return { cls: st.className, rot: st.dataset.rot, l: Math.round(r.left), t: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), ow: st.offsetWidth, oh: st.offsetHeight, tr: getComputedStyle(st).transform, fit: getComputedStyle(v).objectFit, bodyRot: document.body.classList.contains('watch-fs-rot'), btn: rb ? rb.getAttribute('aria-label') : '', pressed: rb ? rb.getAttribute('aria-pressed') : null }; })()`);
+        results.info.rotBtn.backUpright = backUp;
+        check('B25', '再点旋转按钮转回竖屏：留在全屏但取消旋转（舞台正放 390×844、transform none、视频恢复 contain、轻提示方向复位、按钮恢复「旋转屏幕」）', String(backUp.cls).includes('fs-css') && !String(backUp.cls).includes('fs-rot') && backUp.rot === '0' && backUp.l === 0 && backUp.t === 0 && backUp.w === 390 && backUp.h === 844 && backUp.ow === 390 && backUp.oh === 844 && backUp.tr === 'none' && backUp.fit === 'contain' && backUp.bodyRot === false && backUp.btn === '旋转屏幕' && backUp.pressed === 'false', JSON.stringify(backUp));
+
+        // 旋转中退出全屏 → 恢复普通竖屏页面
         await ev(linPage.session, `(() => { document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true })); return true; })()`);
         await sleep(280);
+        await ev(linPage.session, `(() => { const b = document.querySelector('.ctl-row .rotbtn'); if (b) b.click(); return !!b; })()`);
+        await waitFor(linPage.session, `document.querySelector('.stage').classList.contains('fs-rot')`, { timeout: 3000, label: '再次旋转全屏' });
+        await sleep(260);
         await ev(linPage.session, `(() => { const b = document.querySelector('.ctl-row button[aria-label="退出全屏"]'); if (b) b.click(); return !!b; })()`);
-        await waitFor(linPage.session, `(() => { const st = document.querySelector('.stage'); return !st.classList.contains('fs-css') && !st.classList.contains('fs-rot'); })()`, { timeout: 4000, label: '退出旋转全屏' });
+        await waitFor(linPage.session, `(() => { const st = document.querySelector('.stage'); return !st.classList.contains('fs-css') && !st.classList.contains('fs-rot') && st.dataset.rot === '0'; })()`, { timeout: 4000, label: '旋转态下退出全屏' });
         await sleep(340);
-        const ex = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); const cs = getComputedStyle(st); const v = document.querySelector('video.w-video'); return { cls: st.className, tr: cs.transform, pos: cs.position, l: Math.round(r.left), w: Math.round(r.width), h: Math.round(r.height), ratio: +(r.width / r.height).toFixed(3), bodyRot: document.body.classList.contains('watch-fs-rot'), htmlOv: document.documentElement.style.overflow, fsChat: !!document.querySelector('.fs-chat'), playing: !v.paused, rot: st.dataset.rot }; })()`);
-        results.info.rotFs.exit = ex;
-        check('B25', '退出全屏恢复竖屏：旋转/全屏样式全部移除、舞台回到竖屏页面 16:9 布局（transform none）、轻提示方向复位、滚动恢复、视频继续播放', !String(ex.cls).includes('fs-rot') && !String(ex.cls).includes('fs-css') && !String(ex.cls).includes('fs-cover') && ex.tr === 'none' && ex.pos === 'relative' && ex.rot === '0' && ex.w > 300 && ex.w <= 390 && Math.abs(ex.ratio - 16 / 9) < 0.04 && ex.bodyRot === false && ex.htmlOv === '' && ex.fsChat === false && ex.playing === true, JSON.stringify(ex));
+        const ex = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); const cs = getComputedStyle(st); const v = document.querySelector('video.w-video'); return { cls: st.className, tr: cs.transform, pos: cs.position, l: Math.round(r.left), w: Math.round(r.width), h: Math.round(r.height), ratio: +(r.width / r.height).toFixed(3), bodyRot: document.body.classList.contains('watch-fs-rot'), htmlOv: document.documentElement.style.overflow, fsChat: !!document.querySelector('.fs-chat'), playing: !v.paused }; })()`);
+        results.info.rotBtn.exit = ex;
+        check('B25', '旋转态下退出全屏：旋转与全屏样式全部移除、恢复竖屏页面 16:9 布局（transform none）、轻提示复位、滚动恢复、视频继续播放', !String(ex.cls).includes('fs-rot') && !String(ex.cls).includes('fs-css') && ex.tr === 'none' && ex.pos === 'relative' && ex.w > 300 && ex.w <= 390 && Math.abs(ex.ratio - 16 / 9) < 0.04 && ex.bodyRot === false && ex.htmlOv === '' && ex.fsChat === false && ex.playing === true, JSON.stringify(ex));
 
-        // 再次进入 → 模拟把手机横过来（自动旋转开启 / 方向锁定成功：视口变 844×390）→ 自动取消 CSS 旋转，由真实横屏铺满
+        // 不在全屏时直接点旋转按钮：一步进入旋转全屏
         await ev(linPage.session, `(() => { document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true })); return true; })()`);
         await sleep(220);
-        await ev(linPage.session, `(() => { const b = document.querySelector('.ctl-row button[aria-label="全屏"]'); if (b) b.click(); return !!b; })()`);
-        await waitFor(linPage.session, `(() => { const st = document.querySelector('.stage'); return st.classList.contains('fs-css') && st.classList.contains('fs-rot'); })()`, { timeout: 4000, label: '再次进入旋转全屏' });
+        await ev(linPage.session, `(() => { const b = document.querySelector('.ctl-row .rotbtn'); if (b) b.click(); return !!b; })()`);
+        await waitFor(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); return st.classList.contains('fs-css') && st.classList.contains('fs-rot') && Math.round(r.width) === 390 && Math.round(r.height) === 844; })()`, { timeout: 4000, label: '页面内直接点旋转按钮进入旋转全屏' });
+        await sleep(320);
+        const direct = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); const v = document.querySelector('video.w-video'); return { fsCss: st.classList.contains('fs-css'), fsRot: st.classList.contains('fs-rot'), w: Math.round(r.width), h: Math.round(r.height), fit: getComputedStyle(v).objectFit, playing: !v.paused }; })()`);
+        results.info.rotBtn.direct = direct;
+        check('B25', '不在全屏时直接点「旋转屏幕」：自动进入全屏并旋转铺满整屏（390×844、视频 cover、继续播放）', direct.fsCss === true && direct.fsRot === true && direct.w === 390 && direct.h === 844 && direct.fit === 'cover' && direct.playing === true, JSON.stringify(direct));
+        await shot(linPage.session, 'qa-15-rotate-btn-direct.png');
+
+        // 设备真的变成横屏（用户开了系统自动旋转并横过手机）→ 自动取消 CSS 旋转，由真实横屏接管
         await cdp.send('Emulation.setDeviceMetricsOverride', { width: 844, height: 390, deviceScaleFactor: 2, mobile: true }, linPage.session);
         await waitFor(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); return st.classList.contains('fs-css') && !st.classList.contains('fs-rot') && Math.round(r.width) === 844 && Math.round(r.height) === 390; })()`, { timeout: 4000, label: '视口变横屏后自动取消旋转' });
         await sleep(300);
-        const land = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); const cs = getComputedStyle(st); const v = document.querySelector('video.w-video'); const b = document.querySelector('.bar'); return { rot: st.classList.contains('fs-rot'), fsCss: st.classList.contains('fs-css'), cover: st.classList.contains('fs-cover'), tr: cs.transform, l: Math.round(r.left), t: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), ow: st.offsetWidth, oh: st.offsetHeight, fit: getComputedStyle(v).objectFit, barOw: b.offsetWidth, barW: Math.round(b.getBoundingClientRect().width), barH: Math.round(b.getBoundingClientRect().height), bodyRot: document.body.classList.contains('watch-fs-rot'), playing: !v.paused }; })()`);
-        results.info.rotFs.landscape = land;
-        check('B25', '设备真的变成横屏（自动旋转开启 / 方向锁定成功）时自动取消 CSS 旋转：舞台回归 844×390 正放并铺满视口、视频仍铺满、进度条恢复横向、轻提示方向复位', land.rot === false && land.fsCss === true && land.cover === true && land.tr === 'none' && land.l === 0 && land.t === 0 && land.w === 844 && land.h === 390 && land.ow === 844 && land.oh === 390 && land.fit === 'cover' && land.barOw >= 760 && Math.abs(land.barW - land.barOw) <= 1 && land.bodyRot === false && land.playing === true, JSON.stringify(land));
-        await shot(linPage.session, 'qa-15-rot-to-landscape.png');
+        const land = await ev(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); const cs = getComputedStyle(st); const v = document.querySelector('video.w-video'); const b = document.querySelector('.bar'); return { rot: st.classList.contains('fs-rot'), fsCss: st.classList.contains('fs-css'), tr: cs.transform, l: Math.round(r.left), t: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), fit: getComputedStyle(v).objectFit, barW: Math.round(b.getBoundingClientRect().width), barH: Math.round(b.getBoundingClientRect().height), bodyRot: document.body.classList.contains('watch-fs-rot'), rotBtn: !!document.querySelector('.ctl-row .rotbtn'), playing: !v.paused }; })()`);
+        results.info.rotBtn.landscape = land;
+        check('B25', '设备真实变为横屏（844×390）时自动取消旋转：舞台回归 844×390 正放铺满、视频恢复 contain、进度条恢复横向、轻提示方向复位、继续播放；横屏视口下旋转按钮隐藏', land.rot === false && land.fsCss === true && land.tr === 'none' && land.l === 0 && land.t === 0 && land.w === 844 && land.h === 390 && land.fit === 'contain' && land.barW > land.barH * 10 && land.bodyRot === false && land.rotBtn === false && land.playing === true, JSON.stringify(land));
 
-        // 视口回到竖屏 → 自动重新旋转 90° 铺满
-        await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, linPage.session);
-        await waitFor(linPage.session, `(() => { const st = document.querySelector('.stage'); const r = st.getBoundingClientRect(); return st.classList.contains('fs-css') && st.classList.contains('fs-rot') && Math.round(r.width) === 390 && Math.round(r.height) === 844; })()`, { timeout: 4000, label: '视口回到竖屏后自动重新旋转' });
-        check('B25', '视口回到竖屏时自动重新旋转 90° 铺满（无需再点全屏）', true);
+        // 收尾：退出全屏
         await ev(linPage.session, `(() => { document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true })); return true; })()`);
         await sleep(280);
         await ev(linPage.session, `(() => { const b = document.querySelector('.ctl-row button[aria-label="退出全屏"]'); if (b) b.click(); return !!b; })()`);
@@ -1736,8 +1753,6 @@ if (!fs.existsSync(EDGE)) {
           if (st) { try { delete st.requestFullscreen; } catch {} try { delete st.webkitRequestFullscreen; } catch {} }
           const ex = document.querySelector('.ctl-row button[aria-label="退出全屏"]');
           if (ex) ex.click();
-          const fb = document.querySelector('.fitbtn');
-          if (fb && fb.textContent.trim() === '适应') fb.click();
           document.body.classList.remove('watch-fs-rot');
           return true;
         })()`).catch(() => {});
