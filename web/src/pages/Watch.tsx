@@ -323,6 +323,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const tapDownRef = useRef<{ id: number; x: number; y: number; t: number; touch: boolean } | null>(null);
   const tapPendingRef = useRef<{ timer: number; x: number; y: number } | null>(null);
   const lastTapRef = useRef<{ t: number; x: number; y: number; touch: boolean } | null>(null);
+  const tapSuppressUntilRef = useRef(0); // 点击中央播放按钮后短暂忽略画面点按（双击按钮的第二下落回画面时不再触发暂停/全屏）
   const fullscreenRef = useRef<() => void>(() => {});
   const [muted, setMuted] = useState(false);
   const [mutedByPolicy, setMutedByPolicy] = useState(false);
@@ -1118,10 +1119,18 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     fsWakeRef.current();
   }, [centerPulseFor, dur, ended, togglePlay]);
 
+  // 暂停时屏幕中央的常驻「播放 / 重播」大按钮：单击（触屏轻点一次）直接播放；随后 420ms 内忽略画面上的其它点按
+  const onCenterPlayClick = () => {
+    if (centerPulse) return;
+    tapSuppressUntilRef.current = performance.now() + 420;
+    toggleWithFeedback();
+  };
+
   // 电脑（鼠标）：与 B 站网页端一致 —— 单击画面切换播放/暂停（延迟 300ms 以区分双击），双击画面切换全屏/退出全屏
   // 手机/触屏：双击画面切换播放/暂停（不进入全屏）；单击仅唤醒控制栏/收起菜单，不影响播放
   const registerStageTap = useCallback((x: number, y: number, touch = false) => {
     const now = performance.now();
+    if (now < tapSuppressUntilRef.current) return;
     const prev = lastTapRef.current;
     if (touch) {
       if (prev && prev.touch && now - prev.t <= 320 && Math.hypot(x - prev.x, y - prev.y) <= 60) {
@@ -2557,11 +2566,18 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
               <div
                 className={`p-center${centerPulse ? ' show pulse' : ' show persistent'}${centerPulse ? ` ${centerPulse.kind}` : ''}`}
                 key={centerPulse ? `pulse-${centerPulse.n}` : `idle-${centerKind}`}
-                aria-hidden="true"
+                aria-hidden={centerPulse ? 'true' : undefined}
               >
-                <span className="p-center-btn">
+                <button
+                  type="button"
+                  className="p-center-btn"
+                  tabIndex={centerPulse ? -1 : 0}
+                  aria-label={centerKind === 'replay' ? '重新播放' : centerKind === 'pause' ? '暂停' : '播放'}
+                  title={centerPulse ? undefined : centerKind === 'replay' ? '重新播放（空格）' : '播放（空格）'}
+                  onClick={centerPulse ? undefined : onCenterPlayClick}
+                >
                   {centerKind === 'pause' ? <IcoCenterPause /> : centerKind === 'replay' ? <IcoCenterReplay /> : <IcoCenterPlay />}
-                </span>
+                </button>
               </div>
             ) : null}
 

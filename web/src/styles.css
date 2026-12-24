@@ -1228,6 +1228,8 @@ body.watch-css-fs #snack { z-index: 10001; }
   position: relative;
   width: 68px;
   height: 68px;
+  padding: 0;
+  font: inherit;
   border-radius: 50%;
   display: grid;
   place-items: center;
@@ -1237,9 +1239,19 @@ body.watch-css-fs #snack { z-index: 10001; }
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.12);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
+  -webkit-tap-highlight-color: transparent;
 }
 .watch-view .p-center-btn svg { display: block; width: 34px; height: 34px; filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.35)); }
-.watch-view .p-center.persistent .p-center-btn { animation: wvCenterIn 0.18s ease both; }
+/* 暂停/播完时常驻：整个大按钮可点（单击/轻点一次直接播放或重播）；脉冲反馈期间不可点，避免连点重复切换 */
+.watch-view .p-center.persistent .p-center-btn {
+  animation: wvCenterIn 0.18s ease both;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, filter 0.16s ease;
+}
+.watch-view .p-center.persistent .p-center-btn:hover { background: rgba(14, 14, 18, 0.62); border-color: rgba(255, 255, 255, 0.42); }
+.watch-view .p-center.persistent .p-center-btn:active { filter: brightness(1.14); }
+.watch-view .p-center.persistent .p-center-btn:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.88); outline-offset: 3px; }
 .watch-view .p-center.pulse .p-center-btn { animation: wvCenterPulse 0.68s cubic-bezier(0.22, 0.8, 0.28, 1) both; }
 @keyframes wvCenterIn { from { opacity: 0; transform: scale(0.84); } to { opacity: 1; transform: scale(1); } }
 @keyframes wvCenterPulse {

@@ -588,6 +588,58 @@ async function main() {
     check('触屏双击暂停：中央弹出暂停图标脉冲，且不进入全屏', /pulse/.test(touchPulsePause.cls) && /pause/.test(touchPulsePause.cls) && touchPulsePause.anim.includes('wvCenterPulse') && touchPulsePause.svg && !touchPauseFs.native && !touchPauseFs.css, JSON.stringify({ pulse: touchPulsePause, fs: touchPauseFs }));
     await shot(lin.session, '32h-watch-touch-double-pause.png');
 
+    /* ---------- 6.8 暂停时中央常驻「播放」大按钮：轻点/单击一次直接播放 ---------- */
+    console.log('6.8) 暂停时中央播放按钮：轻点一次即播放（两端同步）、带脉冲；快速第二下落在画面上被忽略');
+    await sleep(850); // 等暂停脉冲（720ms）结束，切为常驻可点按钮
+    const centerBtn = await ev(lin.session, `(() => {
+      const c = document.querySelector('.p-center'); const b = c && c.querySelector('.p-center-btn');
+      if (!c || !b) return null;
+      const r = b.getBoundingClientRect();
+      return { cls: c.className, tag: b.tagName, pe: getComputedStyle(b).pointerEvents, cursor: getComputedStyle(b).cursor, label: b.getAttribute('aria-label'), parentHidden: c.getAttribute('aria-hidden'), tabIndex: b.tabIndex, w: Math.round(r.width), h: Math.round(r.height) };
+    })()`);
+    results.info.centerBtn = centerBtn;
+    check('暂停时中央常驻播放按钮可点：button 元素、pointer-events:auto、手型光标、「播放」标签、≥60px、不再对无障碍隐藏', !!centerBtn && /persistent/.test(centerBtn.cls) && centerBtn.tag === 'BUTTON' && centerBtn.pe === 'auto' && centerBtn.cursor === 'pointer' && centerBtn.label === '播放' && centerBtn.parentHidden === null && centerBtn.tabIndex === 0 && centerBtn.w >= 60 && centerBtn.h >= 60, JSON.stringify(centerBtn));
+
+    const centerTap = await ev(lin.session, `(async () => {
+      const b = document.querySelector('.p-center.persistent .p-center-btn');
+      if (!b) return { ok: false };
+      const r = b.getBoundingClientRect();
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      const fire = (type) => b.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 31, pointerType: 'touch', button: 0, buttons: type === 'pointerdown' ? 1 : 0 }));
+      fire('pointerdown'); fire('pointerup');
+      b.click();
+      // 模拟「双击按钮」的第二下：按钮已消失，这一下落在画面上（鼠标指针），应被短暂忽略
+      await new Promise((res) => setTimeout(res, 90));
+      const v = document.querySelector('video.w-video');
+      const fireM = (type) => v.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 32, pointerType: 'mouse', button: 0, buttons: type === 'pointerdown' ? 1 : 0 }));
+      fireM('pointerdown'); fireM('pointerup');
+      return { ok: true, label: b.getAttribute('aria-label'), x, y, w: Math.round(r.width), h: Math.round(r.height) };
+    })()`);
+    await sleep(110);
+    const centerPlayPulse = await ev(lin.session, `(() => { const c = document.querySelector('.p-center'); const b = c && c.querySelector('.p-center-btn'); return { cls: c ? c.className : '', anim: b ? getComputedStyle(b).animationName : '', svg: !!(b && b.querySelector('svg')), tag: b ? b.tagName : '' }; })()`);
+    await waitFor(lin.session, `!document.querySelector('video.w-video').paused`, { timeout: 8000, label: '轻点中央播放按钮后林小溪播放' });
+    await waitFor(chen.session, `!document.querySelector('video.w-video').paused`, { timeout: 8000, label: '轻点中央播放按钮后陈默同步播放' });
+    const centerPlaySrv = await serverState(lin.session);
+    const centerPlayFs = await ev(lin.session, `(() => { const st = document.querySelector('.stage'); return { native: !!document.fullscreenElement, css: st.classList.contains('fs-css') }; })()`);
+    results.info.centerBtnPlay = { centerTap, pulse: centerPlayPulse, fs: centerPlayFs, playing: centerPlaySrv.state?.playing };
+    check('暂停时轻点中央播放按钮：一次轻点即恢复播放且两端同步（服务端 playing=true）', centerTap.ok && centerTap.label === '播放' && centerPlaySrv.state?.playing === true, JSON.stringify({ centerTap, playing: centerPlaySrv.state?.playing }));
+    check('轻点中央播放按钮：中央弹出播放图标脉冲（wvCenterPulse），不进入全屏', /pulse/.test(centerPlayPulse.cls) && /play/.test(centerPlayPulse.cls) && centerPlayPulse.anim.includes('wvCenterPulse') && centerPlayPulse.svg && !centerPlayFs.native && !centerPlayFs.css, JSON.stringify({ pulse: centerPlayPulse, fs: centerPlayFs }));
+    await shot(lin.session, '32i-watch-center-play-tap.png');
+    // 已越过 420ms 抑制窗口 + 桌面单击 300ms 延迟：若第二次点击未被忽略，此时应已暂停
+    await sleep(700);
+    const afterQuickSecond = await ev(lin.session, `(() => { const st = document.querySelector('.stage'); const v = document.querySelector('video.w-video'); return { playing: !v.paused, fsNative: !!document.fullscreenElement, fsCss: st.classList.contains('fs-css'), cls: (document.querySelector('.p-center') || {}).className || '' }; })()`);
+    const afterQuickSrv = await serverState(lin.session);
+    results.info.centerBtnQuickSecond = { afterQuickSecond, playing: afterQuickSrv.state?.playing };
+    check('点击中央播放按钮后 90ms 的快速第二下（落在画面上）被忽略：仍在播放、不进入全屏', afterQuickSecond.playing && afterQuickSrv.state?.playing === true && !afterQuickSecond.fsNative && !afterQuickSecond.fsCss, JSON.stringify({ afterQuickSecond, playing: afterQuickSrv.state?.playing }));
+
+    // 再次触屏双击暂停，供下一步验证「再双击恢复播放」（也确认按钮消失后画面双击仍正常）
+    await sleep(450);
+    await tapStage(lin.session, { count: 2, gap: 90, pointerType: 'touch' });
+    await waitFor(lin.session, `document.querySelector('video.w-video').paused`, { timeout: 8000, label: '再次触屏双击后林小溪暂停' });
+    await waitFor(chen.session, `document.querySelector('video.w-video').paused`, { timeout: 8000, label: '再次触屏双击后陈默同步暂停' });
+    const touchPauseAgainSrv = await serverState(lin.session);
+    check('再次触屏双击画面：暂停且两端同步（服务端 playing=false）', touchPauseAgainSrv.state?.playing === false, JSON.stringify(touchPauseAgainSrv.state && { playing: touchPauseAgainSrv.state.playing }));
+
     // 触屏再双击：恢复播放（两端同步），仍不进入全屏
     await sleep(700);
     await tapStage(lin.session, { count: 2, gap: 90, pointerType: 'touch' });
