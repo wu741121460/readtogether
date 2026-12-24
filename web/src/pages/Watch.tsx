@@ -317,10 +317,12 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   // 屏幕中央播放/暂停反馈：pulse 仅在切换瞬间显示（带缩放动画）；常驻态由暂停/结束状态推导
   const [centerPulse, setCenterPulse] = useState<{ kind: 'play' | 'pause' | 'replay'; n: number } | null>(null);
   const centerPulseTimerRef = useRef<number | undefined>(undefined);
-  // 单击播放/暂停、双击全屏/退出（参考 B 站网页端）：单击延迟 300ms 合并双击，避免双击时误触发播放暂停
-  const tapDownRef = useRef<{ id: number; x: number; y: number; t: number } | null>(null);
+  // 画面交互按指针类型区分（参考 B 站网页端 / 手机端）：
+  // - 电脑（鼠标）：单击播放/暂停（延迟 300ms 以合并双击）、双击切换全屏/退出全屏
+  // - 手机/触屏：单击仅唤醒控制栏与收起菜单，双击播放/暂停（不切换全屏）
+  const tapDownRef = useRef<{ id: number; x: number; y: number; t: number; touch: boolean } | null>(null);
   const tapPendingRef = useRef<{ timer: number; x: number; y: number } | null>(null);
-  const lastTapRef = useRef<{ t: number; x: number; y: number } | null>(null);
+  const lastTapRef = useRef<{ t: number; x: number; y: number; touch: boolean } | null>(null);
   const fullscreenRef = useRef<() => void>(() => {});
   const [muted, setMuted] = useState(false);
   const [mutedByPolicy, setMutedByPolicy] = useState(false);
@@ -330,6 +332,8 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const lastVolRef = useRef(volume > 0.001 ? volume : 1);
   // 播放倍速菜单（房间级共享：改倍速后两端一起按新倍速播放）
   const [spdOpen, setSpdOpen] = useState(false);
+  const spdOpenRef = useRef(false);
+  spdOpenRef.current = spdOpen;
   const spdBtnRef = useRef<HTMLButtonElement | null>(null);
   const spdMenuRef = useRef<HTMLDivElement | null>(null);
   const speedRef = useRef(1);
@@ -1114,11 +1118,35 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     fsWakeRef.current();
   }, [centerPulseFor, dur, ended, togglePlay]);
 
-  // 与 B 站网页端一致：单击画面切换播放/暂停（延迟 300ms 以区分双击）；双击画面切换全屏/退出全屏
-  const registerStageTap = useCallback((x: number, y: number) => {
+  // 电脑（鼠标）：与 B 站网页端一致 —— 单击画面切换播放/暂停（延迟 300ms 以区分双击），双击画面切换全屏/退出全屏
+  // 手机/触屏：双击画面切换播放/暂停（不进入全屏）；单击仅唤醒控制栏/收起菜单，不影响播放
+  const registerStageTap = useCallback((x: number, y: number, touch = false) => {
     const now = performance.now();
     const prev = lastTapRef.current;
-    if (prev && now - prev.t <= 300 && Math.hypot(x - prev.x, y - prev.y) <= 56) {
+    if (touch) {
+      if (prev && prev.touch && now - prev.t <= 320 && Math.hypot(x - prev.x, y - prev.y) <= 60) {
+        // 触屏双击：取消可能残留的单击状态，切换播放/暂停（带中央图标反馈，且不触发全屏）
+        if (tapPendingRef.current) {
+          window.clearTimeout(tapPendingRef.current.timer);
+          tapPendingRef.current = null;
+        }
+        lastTapRef.current = null;
+        toggleWithFeedback();
+        return;
+      }
+      if (spdOpenRef.current) {
+        // 倍速菜单打开时的第一次触屏点击只负责收起菜单，不作为双击的第一击
+        setSpdOpen(false);
+        lastTapRef.current = null;
+        fsWakeRef.current();
+        return;
+      }
+      lastTapRef.current = { t: now, x, y, touch: true };
+      setSpdOpen(false);
+      fsWakeRef.current();
+      return;
+    }
+    if (prev && !prev.touch && now - prev.t <= 300 && Math.hypot(x - prev.x, y - prev.y) <= 56) {
       const p = tapPendingRef.current;
       if (p) {
         // 双击：取消第一次单击的延迟，改为切换全屏/退出全屏（不改变播放状态）
@@ -1139,7 +1167,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       lastTapRef.current = null;
       toggleWithFeedback();
     }
-    lastTapRef.current = { t: now, x, y };
+    lastTapRef.current = { t: now, x, y, touch: false };
     const timer = window.setTimeout(() => {
       tapPendingRef.current = null;
       lastTapRef.current = null;
@@ -1148,6 +1176,8 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     tapPendingRef.current = { timer, x, y };
   }, [toggleWithFeedback]);
 
+  const isTouchLike = (e: ReactPointerEvent<HTMLDivElement>) => e.pointerType === 'touch' || e.pointerType === 'pen';
+
   const onStagePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!watchRef.current) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -1155,7 +1185,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       tapDownRef.current = null;
       return;
     }
-    tapDownRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() };
+    tapDownRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), touch: isTouchLike(e) };
   };
   const onStagePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     const d = tapDownRef.current;
@@ -1163,9 +1193,11 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     tapDownRef.current = null;
     if (!watchRef.current) return;
     if (performance.now() - d.t > 700) return;
-    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 14) return;
+    const touch = isTouchLike(e);
+    // 手指触摸的容错略大于鼠标（拇指点按更容易轻微滑动）
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > (touch ? 22 : 14)) return;
     if (isStageControlTarget(e.target)) return;
-    registerStageTap(e.clientX, e.clientY);
+    registerStageTap(e.clientX, e.clientY, touch);
   };
   const onStagePointerCancel = () => {
     tapDownRef.current = null;

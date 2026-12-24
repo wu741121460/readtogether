@@ -175,13 +175,14 @@ async function clickByText(session, sel, text) {
   return ok;
 }
 // 模拟在播放画面上单击/双击（PointerEvent 为真实指针事件的简化替代，冒泡到 .stage 的 React 处理器）
-async function tapStage(session, { count = 1, gap = 90, nx = 0.5, ny = 0.5 } = {}) {
+// pointerType 传 'touch' 可模拟手机端手指点按（用于验证触屏双击播放/暂停的独立逻辑）
+async function tapStage(session, { count = 1, gap = 90, nx = 0.5, ny = 0.5, pointerType = 'mouse' } = {}) {
   return ev(session, `(async () => {
     const stage = document.querySelector('.stage');
     const video = document.querySelector('video.w-video');
     const r = stage.getBoundingClientRect();
     const x = r.left + r.width * ${nx}, y = r.top + r.height * ${ny};
-    const fire = (type) => video.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 11, pointerType: 'mouse', button: 0, buttons: type === 'pointerdown' ? 1 : 0 }));
+    const fire = (type) => video.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 11, pointerType: ${JSON.stringify(pointerType)}, button: 0, buttons: type === 'pointerdown' ? 1 : 0 }));
     const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
     for (let i = 0; i < ${count}; i++) {
       if (i) await sleep(${gap});
@@ -562,6 +563,59 @@ async function main() {
     const focusSrv2 = await serverState(lin.session);
     check('聚焦按钮时再按空格：恢复播放且两端同步', focusSrv2.state?.playing === true, JSON.stringify(focusSrv2.state && { playing: focusSrv2.state.playing }));
     await ev(lin.session, `(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); })()`);
+    // 等上一次「空格恢复播放」的中央脉冲动画（720ms）结束，避免残留的 pulse 类干扰下面的触屏单击检查
+    await sleep(850);
+
+    /* ---------- 6.7 手机端（触屏）交互：双击播放/暂停、不进入全屏；电脑端鼠标逻辑不变 ---------- */
+    console.log('6.7) 触屏交互：双击暂停/继续（不进入全屏）、单击只唤醒不改播放状态；电脑端鼠标单击/双击逻辑不变');
+    // 触屏单击：不切换播放、不进入全屏
+    await tapStage(lin.session, { count: 1, pointerType: 'touch' });
+    await sleep(480);
+    const touchSingle = await ev(lin.session, `(() => { const st = document.querySelector('.stage'); const v = document.querySelector('video.w-video'); return { paused: v.paused, fsNative: !!document.fullscreenElement, fsCss: st.classList.contains('fs-css'), center: (document.querySelector('.p-center') || {}).className || '' }; })()`);
+    const touchSingleSrv = await serverState(lin.session);
+    check('触屏单击画面：不切换播放/暂停、不进入全屏（两端仍在播放）', !touchSingle.paused && touchSingleSrv.state?.playing === true && !touchSingle.fsNative && !touchSingle.fsCss && !/pulse/.test(touchSingle.center), JSON.stringify(touchSingle));
+
+    // 触屏双击：暂停（两端同步）且不进入全屏
+    await tapStage(lin.session, { count: 2, gap: 90, pointerType: 'touch' });
+    await sleep(120);
+    const touchPulsePause = await ev(lin.session, `(() => { const c = document.querySelector('.p-center'); const b = c && c.querySelector('.p-center-btn'); return { cls: c ? c.className : '', anim: b ? getComputedStyle(b).animationName : '', svg: !!(b && b.querySelector('svg')) }; })()`);
+    await waitFor(lin.session, `document.querySelector('video.w-video').paused`, { timeout: 8000, label: '触屏双击后林小溪暂停' });
+    await waitFor(chen.session, `document.querySelector('video.w-video').paused`, { timeout: 8000, label: '触屏双击后陈默同步暂停' });
+    const touchPauseSrv = await serverState(lin.session);
+    const touchPauseFs = await ev(lin.session, `(() => { const st = document.querySelector('.stage'); return { native: !!document.fullscreenElement, css: st.classList.contains('fs-css') }; })()`);
+    results.info.touchDoublePause = { pulse: touchPulsePause, fs: touchPauseFs, playing: touchPauseSrv.state?.playing };
+    check('触屏双击画面：切换为暂停且两端同步（服务端 playing=false）', touchPauseSrv.state?.playing === false, JSON.stringify(touchPauseSrv.state && { playing: touchPauseSrv.state.playing }));
+    check('触屏双击暂停：中央弹出暂停图标脉冲，且不进入全屏', /pulse/.test(touchPulsePause.cls) && /pause/.test(touchPulsePause.cls) && touchPulsePause.anim.includes('wvCenterPulse') && touchPulsePause.svg && !touchPauseFs.native && !touchPauseFs.css, JSON.stringify({ pulse: touchPulsePause, fs: touchPauseFs }));
+    await shot(lin.session, '32h-watch-touch-double-pause.png');
+
+    // 触屏再双击：恢复播放（两端同步），仍不进入全屏
+    await sleep(700);
+    await tapStage(lin.session, { count: 2, gap: 90, pointerType: 'touch' });
+    await sleep(120);
+    const touchPulsePlay = await ev(lin.session, `(() => { const c = document.querySelector('.p-center'); const b = c && c.querySelector('.p-center-btn'); return { cls: c ? c.className : '', anim: b ? getComputedStyle(b).animationName : '', svg: !!(b && b.querySelector('svg')) }; })()`);
+    await waitFor(lin.session, `!document.querySelector('video.w-video').paused`, { timeout: 8000, label: '触屏再双击后林小溪继续' });
+    await waitFor(chen.session, `!document.querySelector('video.w-video').paused`, { timeout: 8000, label: '触屏再双击后陈默同步继续' });
+    const touchPlaySrv = await serverState(lin.session);
+    const touchPlayFs = await ev(lin.session, `(() => { const st = document.querySelector('.stage'); return { native: !!document.fullscreenElement, css: st.classList.contains('fs-css') }; })()`);
+    results.info.touchDoublePlay = { pulse: touchPulsePlay, fs: touchPlayFs, playing: touchPlaySrv.state?.playing };
+    check('触屏再双击画面：恢复播放且两端同步（服务端 playing=true）', touchPlaySrv.state?.playing === true, JSON.stringify(touchPlaySrv.state && { playing: touchPlaySrv.state.playing }));
+    check('触屏双击恢复播放：中央弹出播放图标脉冲，且仍不进入全屏', /pulse/.test(touchPulsePlay.cls) && /play/.test(touchPulsePlay.cls) && touchPulsePlay.anim.includes('wvCenterPulse') && touchPulsePlay.svg && !touchPlayFs.native && !touchPlayFs.css, JSON.stringify({ pulse: touchPulsePlay, fs: touchPlayFs }));
+
+    // 电脑端鼠标逻辑不变：触屏操作后鼠标单击仍延迟 300ms 后暂停（不进入全屏）
+    await sleep(500);
+    await tapStage(lin.session, { count: 1, pointerType: 'mouse' });
+    await sleep(120);
+    const mouseStillPlaying = await ev(lin.session, `!document.querySelector('video.w-video').paused`);
+    await waitFor(lin.session, `document.querySelector('video.w-video').paused`, { timeout: 8000, label: '鼠标单击后林小溪暂停' });
+    await waitFor(chen.session, `document.querySelector('video.w-video').paused`, { timeout: 8000, label: '鼠标单击后陈默同步暂停' });
+    const mousePauseSrv = await serverState(lin.session);
+    const mousePauseFs = await ev(lin.session, `(() => { const st = document.querySelector('.stage'); return { native: !!document.fullscreenElement, css: st.classList.contains('fs-css') }; })()`);
+    check('电脑端鼠标单击仍为播放/暂停（延迟 300ms 生效、不进入全屏）', mouseStillPlaying === true && mousePauseSrv.state?.playing === false && !mousePauseFs.native && !mousePauseFs.css, JSON.stringify({ mouseStillPlaying, playing: mousePauseSrv.state?.playing, fs: mousePauseFs }));
+    // 鼠标单击恢复播放，供后续步骤使用
+    await sleep(450);
+    await tapStage(lin.session, { count: 1, pointerType: 'mouse' });
+    await waitFor(lin.session, `!document.querySelector('video.w-video').paused`, { timeout: 8000, label: '鼠标再单击后林小溪继续' });
+    await waitFor(chen.session, `!document.querySelector('video.w-video').paused`, { timeout: 8000, label: '鼠标再单击后陈默同步继续' });
 
     /* ---------- 7. 拖动进度条 ---------- */
     console.log('7) 林小溪拖动进度条到约 55%，陈默端同步跳转');
