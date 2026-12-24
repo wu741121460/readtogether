@@ -120,6 +120,20 @@ const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2]; // 可选倍速档位（与 server/
 const VOL_KEY = 'rt_watch_vol';
 // 全屏播放中无操作多久后自动收起进度条/控制栏/弹幕输入框（毫秒）
 const FS_CTL_HIDE_MS = 3500;
+// 全屏画面比例：铺满（cover，铺满屏幕不留黑边，可能裁掉少量边缘）/ 适应（contain，完整画面，可能留黑边）
+const FIT_KEY = 'rt_watch_fit';
+const FIT_TIP_KEY = 'rt_watch_fit_tip';
+type FitMode = 'cover' | 'contain';
+function loadFit(): FitMode {
+  try {
+    return localStorage.getItem(FIT_KEY) === 'contain' ? 'contain' : 'cover';
+  } catch {
+    return 'cover';
+  }
+}
+function readViewport(): { w: number; h: number } {
+  return { w: Math.max(1, Math.round(window.innerWidth || 1)), h: Math.max(1, Math.round(window.innerHeight || 1)) };
+}
 
 function normSpeed(raw: unknown): number {
   const n = Number(raw);
@@ -313,6 +327,18 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const fsWakeRef = useRef<() => void>(() => {});
   const fsActiveAtRef = useRef(0); // 最近一次用户操作（或非播放态结束）的时间
   const fsCanHideRef = useRef(false);
+  // 伪横屏（旋转 90°）：竖屏状态下点全屏（系统锁了自动旋转 / iPhone Safari 无元素全屏 / 原生横屏锁定未生效）时，
+  // 把整个舞台顺时针转 90° 并按「宽=视口高、高=视口宽」重新定尺寸，恰好铺满竖屏视口；把手机横过来就是标准横屏全屏。
+  // 退出全屏、或设备真的变成横屏（自动旋转开启 / Android 方向锁定成功）时自动取消。
+  const [vp, setVp] = useState(readViewport);
+  const portraitVp = vp.h > vp.w * 1.05;
+  const [rotFs, setRotFs] = useState(false);
+  const rotFsRef = useRef(false);
+  rotFsRef.current = rotFs;
+  const [natPortrait, setNatPortrait] = useState(false); // 竖屏视频（如短视频）保持竖屏铺满，不旋转
+  const [fit, setFit] = useState<FitMode>(loadFit);
+  const fitRef = useRef(fit);
+  fitRef.current = fit;
 
   const expectedOf = useCallback((s: WatchState | null, at = Date.now()): number => {
     if (!s) return 0;
@@ -810,6 +836,8 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       durRef.current = v.duration;
       setDur(v.duration);
     }
+    // 竖屏视频（高明显大于宽）在竖屏全屏里本来就铺满，不需要转 90°
+    setNatPortrait(v.videoWidth > 0 && v.videoHeight > v.videoWidth * 1.05);
     if (mediaKeyRef.current) markReady(mediaKeyRef.current);
   };
   const onTimeUpdate = () => {
@@ -910,6 +938,21 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     if (mediaKeyRef.current) markReady(mediaKeyRef.current);
   };
 
+  // 视口尺寸跟踪：竖屏/横屏判定、伪横屏舞台尺寸、全屏画面比例都依赖它
+  useEffect(() => {
+    const onResize = () => {
+      const n = readViewport();
+      setVp((p) => (p.w === n.w && p.h === n.h ? p : n));
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    onResize();
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, []);
+
   useEffect(() => {
     const fsEl = () => document.fullscreenElement || (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement || null;
     const onFs = () => {
@@ -919,6 +962,17 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
         // 原生全屏已生效：作废之前排队的「接口存在但不生效」兜底检查，并退出页面内全屏态
         fsReqRef.current += 1;
         setCssFs(false);
+        // 原生全屏下尝试锁定横屏：Android Chrome 等支持，系统自动旋转关着也能把屏幕真的转成横屏；
+        // 不支持 / 被拒绝（桌面、iPad 等）时忽略，仍为竖屏则交给下面的 CSS 旋转兜底
+        try {
+          const p = (screen as unknown as { orientation?: { lock?: (o: string) => Promise<void> } }).orientation?.lock?.('landscape');
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch {}
+      } else {
+        setRotFs(false);
+        try {
+          (screen as unknown as { orientation?: { unlock?: () => void } }).orientation?.unlock?.();
+        } catch {}
       }
     };
     document.addEventListener('fullscreenchange', onFs);
@@ -928,6 +982,37 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       document.removeEventListener('webkitfullscreenchange', onFs);
     };
   }, []);
+
+  // 是否进入「旋转 90° 伪横屏」：全屏 + 当前视口是竖屏 + 横向视频。
+  // 原生全屏时先给浏览器 350ms 用 screen.orientation.lock('landscape') 真正转屏（避免先转一下又弹回）；
+  // 到点仍是竖屏（系统锁了旋转 / 浏览器不支持方向锁定）就进入 CSS 旋转；页面内全屏（iPhone）立即生效。
+  useEffect(() => {
+    if (!isFs || !portraitVp || natPortrait) {
+      if (rotFsRef.current) setRotFs(false);
+      return;
+    }
+    const canLock = !cssFs && typeof (screen as unknown as { orientation?: { lock?: unknown } }).orientation?.lock === 'function';
+    const timer = window.setTimeout(() => {
+      const cur = readViewport();
+      if (cur.h > cur.w * 1.05) setRotFs(true);
+    }, canLock ? 350 : 0);
+    return () => window.clearTimeout(timer);
+  }, [isFs, cssFs, portraitVp, natPortrait, vp.w, vp.h]);
+
+  // 伪横屏生效期间：body 打标记（让全局轻提示也转 90° 显示在横屏顶部）；首次进入给一句操作提示
+  useEffect(() => {
+    if (!rotFs) return;
+    document.body.classList.add('watch-fs-rot');
+    try {
+      if (!localStorage.getItem(FIT_TIP_KEY)) {
+        localStorage.setItem(FIT_TIP_KEY, '1');
+        toast('已旋转为横屏全屏：把手机横过来看；画面默认铺满，如字幕被裁切可点控制栏「铺满」切到「适应」');
+      }
+    } catch {}
+    return () => {
+      document.body.classList.remove('watch-fs-rot');
+    };
+  }, [rotFs, toast]);
 
   // 页面内全屏兜底（iPhone Safari 无元素全屏 API / 原生调用被拒绝）：锁住背景滚动、支持 Esc 退出、尝试锁横屏（不支持则忽略）；样式见 .stage.fs-css
   useEffect(() => {
@@ -1133,8 +1218,9 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     const el = stageRef.current;
     if (!el) return;
     const seq = ++fsReqRef.current;
-    // 页面内全屏兜底中 → 退出
+    // 页面内全屏兜底中 → 退出（同时取消 90° 旋转，恢复竖屏页面）
     if (cssFsRef.current) {
+      setRotFs(false);
       setCssFs(false);
       return;
     }
@@ -1184,16 +1270,17 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     }, 450);
   }, []);
 
-  // 进度条拖动
+  // 进度条拖动：伪横屏（舞台旋转 90°）下进度条在屏幕上是竖向的，本地 x 轴对应屏幕 y 轴（向下为正）
   const barRef = useRef<HTMLDivElement | null>(null);
   const dragTRef = useRef<number | null>(null);
   const [dragT, setDragT] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
-  const ratioFromEvent = (clientX: number): number => {
+  const ratioFromEvent = (clientX: number, clientY: number): number => {
     const el = barRef.current;
     if (!el) return 0;
     const r = el.getBoundingClientRect();
-    return Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+    const raw = rotFsRef.current ? (clientY - r.top) / Math.max(1, r.height) : (clientX - r.left) / Math.max(1, r.width);
+    return Math.max(0, Math.min(1, raw));
   };
   const onBarDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!watch || !dur) return;
@@ -1201,20 +1288,20 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {}
-    const t = ratioFromEvent(e.clientX) * dur;
+    const t = ratioFromEvent(e.clientX, e.clientY) * dur;
     dragTRef.current = t;
     setDragT(t);
     setDragging(true);
   };
   const onBarMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (dragTRef.current === null) return;
-    const t = ratioFromEvent(e.clientX) * dur;
+    const t = ratioFromEvent(e.clientX, e.clientY) * dur;
     dragTRef.current = t;
     setDragT(t);
   };
   const onBarUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (dragTRef.current === null) return;
-    const t = ratioFromEvent(e.clientX) * dur;
+    const t = ratioFromEvent(e.clientX, e.clientY) * dur;
     dragTRef.current = null;
     setDragT(null);
     setDragging(false);
@@ -1768,6 +1855,24 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const nowMain = watch ? `正在看：《${watch.title}》${watch.episodeTitle} · ${watch.lineLabel}` : '还没有人放片 · 从下面挑一部开播';
   const catLabel = CATS.find((c) => c.key === tab)?.label || '电视剧';
 
+  // 全屏画面比例：默认「铺满」（cover，铺满屏幕不留黑边，可能裁掉少量边缘，可一键切「适应」看完整画面）；
+  // 竖屏视频在竖屏全屏里本来就铺满，保持完整显示不裁切
+  const coverFs = isFs && !natPortrait && fit === 'cover';
+  // 伪横屏旋转时：舞台本地（横屏）尺寸 = 视口高 × 视口宽；弹幕飞行距离 --dm-w 也按舞台宽算（旋转后 100vw 仍是竖屏宽）
+  const stageStyle = rotFs
+    ? ({ '--fs-rw': `${vp.h}px`, '--fs-rh': `${vp.w}px`, '--dm-w': `${vp.h}px` } as CSSProperties)
+    : undefined;
+  const toggleFit = () => {
+    const next: FitMode = fitRef.current === 'cover' ? 'contain' : 'cover';
+    fitRef.current = next;
+    setFit(next);
+    try {
+      localStorage.setItem(FIT_KEY, next);
+    } catch {}
+    fsWakeRef.current();
+    toast(next === 'cover' ? '画面已铺满屏幕（如字幕被裁切可切回「适应」）' : '已切换为适应：显示完整画面，可能有黑边');
+  };
+
   // 全屏沉浸：播放中 3.5 秒无操作 → 进度条 / 控制栏 / 标题栏 / 弹幕输入框一起淡出；
   // 暂停、拖拽进度、缓冲/卡顿、出错或正在输入弹幕时不收起（参考 B 站/YouTube 全屏播放器的行为）。
   // 用「最近操作时间 + 定时检查」而不是每次状态变化重置定时器，避免缓冲抖动把自动隐藏一直往后推。
@@ -1945,7 +2050,12 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       <div className={`watch-wrap lay-${layout}`}>
         {/* ---------- 播放器 ---------- */}
         <section className="w-player" aria-label="一起看播放器">
-          <div className={`stage${watch ? '' : ' idle'}${watch && !watch.playing ? ' paused' : ''}${isFs && fsIdle ? ' fs-idle' : ''}${cssFs ? ' fs-css' : ''}`} ref={stageRef}>
+          <div
+            className={`stage${watch ? '' : ' idle'}${watch && !watch.playing ? ' paused' : ''}${isFs && fsIdle ? ' fs-idle' : ''}${cssFs ? ' fs-css' : ''}${rotFs ? ' fs-rot' : ''}${coverFs ? ' fs-cover' : ''}`}
+            style={stageStyle}
+            ref={stageRef}
+            data-rot={rotFs ? '1' : '0'}
+          >
             <video
               ref={videoRef}
               className="w-video"
@@ -2131,6 +2241,18 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
                       />
                     </div>
                   </>
+                ) : null}
+                {isFs && !natPortrait ? (
+                  <button
+                    className={`fitbtn${coverFs ? ' on' : ''}`}
+                    type="button"
+                    title={coverFs ? '画面铺满屏幕（可能裁切少量边缘）· 点击改为适应，看完整画面' : '画面适应（完整画面，可能留黑边）· 点击改为铺满屏幕'}
+                    aria-label={coverFs ? '画面已铺满，点击切换为适应' : '画面已适应，点击切换为铺满'}
+                    aria-pressed={coverFs}
+                    onClick={toggleFit}
+                  >
+                    {coverFs ? '铺满' : '适应'}
+                  </button>
                 ) : null}
                 <button className="iconbtn ghost" type="button" title={isFs ? '退出全屏' : '全屏'} aria-label={isFs ? '退出全屏' : '全屏'} onClick={toggleFullscreen}>
                   <IcoFull />
