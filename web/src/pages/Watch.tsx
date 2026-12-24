@@ -319,13 +319,34 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const fsWakeRef = useRef<() => void>(() => {});
   const fsActiveAtRef = useRef(0); // 最近一次用户操作（或非播放态结束）的时间
   const fsCanHideRef = useRef(false);
-  // 手动旋转屏幕：竖屏下点「旋转屏幕」按钮，把整个舞台顺时针转 90° 铺满整屏（把手机横过来看就是标准横屏全屏）；
-  // 再点一次转回竖屏。不做自动旋转：退出全屏、或设备真的变成横屏（开了系统自动旋转）时自动取消。
+  // 手动旋转屏幕：竖屏下点「旋转屏幕」按钮切换到横屏全屏；
+  // - 支持系统方向锁定的浏览器（Android Chrome 等）：原生全屏后尝试 screen.orientation.lock('landscape')，由系统真正把屏幕转成横屏；
+  // - 不支持（iPhone Safari 等）：把整个舞台当作「虚拟横屏视口」（宽=视口高、高=视口宽，顺时针 90° 铺满整屏），
+  //   内部按与系统横屏完全一致的横屏布局重排（fs-land 类），画面完整显示（contain）不裁切。
+  // 不做自动旋转：只由按钮触发；退出全屏、或设备真的变成横屏时自动取消。
   const [vp, setVp] = useState(readViewport);
   const portraitVp = vp.h > vp.w * 1.05;
-  const [rotFs, setRotFs] = useState(false);
+  const [rotFs, setRotFs] = useState(false); // 伪横屏（CSS 旋转虚拟视口）
   const rotFsRef = useRef(false);
   rotFsRef.current = rotFs;
+  const [sysRot, setSysRot] = useState(false); // 系统级横屏锁定生效中（真实屏幕旋转）
+  const sysRotRef = useRef(false);
+  sysRotRef.current = sysRot;
+  const unlockOrient = useCallback(() => {
+    try {
+      (screen as unknown as { orientation?: { unlock?: () => void } }).orientation?.unlock?.();
+    } catch {}
+  }, []);
+  const showRotTip = useCallback(
+    (txt: string) => {
+      try {
+        if (localStorage.getItem(ROT_TIP_KEY)) return;
+        localStorage.setItem(ROT_TIP_KEY, '1');
+      } catch {}
+      toast(txt);
+    },
+    [toast],
+  );
 
   const expectedOf = useCallback((s: WatchState | null, at = Date.now()): number => {
     if (!s) return 0;
@@ -957,10 +978,21 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     };
   }, []);
 
-  // 旋转态自动复位：退出全屏（Esc / 退出按钮 / 系统返回），或设备真的变成横屏（用户开了系统自动旋转）时取消 90° 旋转
+  // 旋转态自动复位：退出全屏（Esc / 退出按钮 / 系统返回），或设备真的变成横屏（用户开了系统自动旋转）时取消 90° 虚拟旋转
   useEffect(() => {
     if (rotFsRef.current && (!isFs || !portraitVp)) setRotFs(false);
   }, [isFs, portraitVp]);
+
+  // 系统级横屏锁定态：退出全屏时解除锁定；屏幕已恢复竖屏时复位按钮状态
+  useEffect(() => {
+    if (!isFs && sysRotRef.current) {
+      setSysRot(false);
+      unlockOrient();
+    }
+  }, [isFs, unlockOrient]);
+  useEffect(() => {
+    if (sysRot && portraitVp) setSysRot(false);
+  }, [sysRot, portraitVp]);
 
   // 旋转态期间给 body 打标记：全局轻提示也转 90° 显示在横屏顶部（样式见 body.watch-fs-rot #snack）
   useEffect(() => {
@@ -981,10 +1013,6 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     body.style.overflow = 'hidden';
     body.style.overscrollBehavior = 'none';
     body.classList.add('watch-css-fs');
-    try {
-      const p = (screen as unknown as { orientation?: { lock?: (o: string) => Promise<void> } }).orientation?.lock?.('landscape');
-      if (p && typeof p.catch === 'function') p.catch(() => {});
-    } catch {}
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setCssFs(false);
     };
@@ -995,9 +1023,6 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       body.style.overscrollBehavior = prev.bodyOverscroll;
       body.classList.remove('watch-css-fs');
       window.removeEventListener('keydown', onKey);
-      try {
-        (screen as unknown as { orientation?: { unlock?: () => void } }).orientation?.unlock?.();
-      } catch {}
     };
   }, [cssFs]);
 
@@ -1178,6 +1203,10 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     // 页面内全屏兜底中 → 退出（同时取消旋转，恢复竖屏页面）
     if (cssFsRef.current) {
       setRotFs(false);
+      if (sysRotRef.current) {
+        setSysRot(false);
+        unlockOrient();
+      }
       setCssFs(false);
       return;
     }
@@ -1185,6 +1214,11 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     const nativeEl = document.fullscreenElement || d.webkitFullscreenElement || null;
     // 原生全屏中 → 退出
     if (nativeEl) {
+      setRotFs(false);
+      if (sysRotRef.current) {
+        setSysRot(false);
+        unlockOrient();
+      }
       try {
         if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
         else d.webkitExitFullscreen?.();
@@ -1227,21 +1261,91 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     }, 450);
   }, []);
 
-  // 手动「旋转屏幕」按钮：竖屏下点一下 → 顺时针旋转 90° 铺满整屏（不在全屏时同时进入全屏）；再点一下 → 转回竖屏（留在全屏）
+  // 手动「旋转屏幕」按钮：
+  // 1) 能原生全屏且支持 screen.orientation.lock：尝试真正的系统级横屏旋转（视口本身变成 844×390，等同于把手机横过来）；
+  // 2) 系统没有真正转屏 / 不支持（iPhone Safari 等）：用「虚拟横屏视口」兜底 —— 把整块舞台设成横屏尺寸（宽=视口高、高=视口宽）
+  //    并顺时针旋转 90° 铺满屏幕，内部用 fs-land 类按横屏布局完整重排（与系统横屏一致，视频 contain 完整显示）。
+  // 再点一次：系统锁定 → 解锁；虚拟横屏 → 取消旋转。不在全屏时点击会同时进入全屏。
   const toggleRotate = () => {
-    if (rotFsRef.current) {
+    if (rotFsRef.current || sysRotRef.current) {
       setRotFs(false);
+      if (sysRotRef.current) {
+        setSysRot(false);
+        unlockOrient();
+      }
       fsWakeRef.current();
       return;
     }
+    const el = stageRef.current;
+    if (!el) return;
+    const doc = document as Document & { webkitFullscreenElement?: Element | null };
+    const req =
+      (el as HTMLElement & { requestFullscreen?: () => Promise<void> | void; webkitRequestFullscreen?: () => Promise<void> | void }).requestFullscreen ||
+      (el as HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void }).webkitRequestFullscreen;
+    const orient = (screen as unknown as { orientation?: { lock?: (o: string) => Promise<void> } }).orientation;
+    const canLock = typeof req === 'function' && !!orient && typeof orient.lock === 'function';
+
+    // 兜底：虚拟横屏视口（整屏旋转 90° 并按横屏布局重排）
+    const goPseudo = () => {
+      if (!document.fullscreenElement && !doc.webkitFullscreenElement) setCssFs(true);
+      setRotFs(true);
+      showRotTip('已旋转为横屏全屏：把手机横过来看；再点一次旋转按钮可转回竖屏');
+      fsWakeRef.current();
+    };
+
+    // 1) 先尝试真正的系统级横屏（Android Chrome 等在原生全屏下支持方向锁定）
+    if (canLock) {
+      const seq = ++fsReqRef.current;
+      const waitSystemRotate = () => {
+        if (fsReqRef.current !== seq) return;
+        let p: Promise<void> | void = undefined;
+        try {
+          p = orient!.lock!.call(orient, 'landscape');
+        } catch {}
+        const check = () => {
+          window.setTimeout(() => {
+            if (fsReqRef.current !== seq) return;
+            const cur = readViewport();
+            if (cur.w > cur.h * 1.05) {
+              // 系统已真正转成横屏：视口本身就是横屏，整页按系统横屏布局重排，不再需要 CSS 旋转
+              setSysRot(true);
+              if (!document.fullscreenElement && !doc.webkitFullscreenElement) setCssFs(true);
+              showRotTip('已切换为横屏全屏；再点一次旋转按钮可转回竖屏');
+              fsWakeRef.current();
+            } else {
+              // 系统没有真正转屏（桌面浏览器 / 锁定被拒绝）：降级为虚拟横屏视口
+              goPseudo();
+            }
+          }, 320);
+        };
+        if (p && typeof p.then === 'function') p.then(check, check);
+        else check();
+      };
+      const isNativeFs = !!document.fullscreenElement || !!doc.webkitFullscreenElement;
+      if (isNativeFs) {
+        waitSystemRotate();
+        return;
+      }
+      const fail = () => {
+        if (fsReqRef.current !== seq) return;
+        goPseudo();
+      };
+      let ret: Promise<void> | void;
+      try {
+        ret = req!.call(el);
+      } catch {
+        fail();
+        return;
+      }
+      if (ret && typeof ret.then === 'function') ret.then(waitSystemRotate, fail);
+      else waitSystemRotate();
+      return;
+    }
+
+    // 2) 不支持系统方向锁定（iPhone Safari 等）：直接页面内全屏 + 虚拟横屏视口
     setRotFs(true);
     if (!isFs) toggleFullscreen();
-    try {
-      if (!localStorage.getItem(ROT_TIP_KEY)) {
-        localStorage.setItem(ROT_TIP_KEY, '1');
-        toast('已旋转为横屏全屏：把手机横过来看；再点一次旋转按钮可转回竖屏');
-      }
-    } catch {}
+    showRotTip('已旋转为横屏全屏：把手机横过来看；再点一次旋转按钮可转回竖屏');
     fsWakeRef.current();
   };
 
@@ -1830,10 +1934,15 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const nowMain = watch ? `正在看：《${watch.title}》${watch.episodeTitle} · ${watch.lineLabel}` : '还没有人放片 · 从下面挑一部开播';
   const catLabel = CATS.find((c) => c.key === tab)?.label || '电视剧';
 
-  // 旋转 90° 时：舞台本地（横屏）尺寸 = 视口高 × 视口宽，旋转后恰好铺满整块竖屏；弹幕飞行距离 --dm-w 也按舞台宽算
+  // 虚拟横屏（旋转 90°）时：舞台本地（横屏）尺寸 = 视口高 × 视口宽，旋转后恰好铺满整块竖屏；弹幕飞行距离 --dm-w 也按舞台宽算
   const stageStyle = rotFs
     ? ({ '--fs-rw': `${vp.h}px`, '--fs-rh': `${vp.w}px`, '--dm-w': `${vp.h}px` } as CSSProperties)
     : undefined;
+  // 横屏布局（与手机系统横屏完全一致）：
+  // - 真实横屏全屏：视口本身就是横屏且为手机矮屏（高 ≤ 500）；
+  // - 虚拟横屏：旋转后本地宽高对调（本地高 = 竖屏视口宽 ≤ 500 视为手机屏）。
+  // 两者共用同一套 .fs-land 样式，保证旋转后的布局/控件尺寸与系统横屏一致，且不受竖屏 max-width 媒体查询干扰。
+  const fsLand = rotFs ? vp.w <= 500 : isFs && !portraitVp && vp.h <= 500;
 
   // 全屏沉浸：播放中 3.5 秒无操作 → 进度条 / 控制栏 / 标题栏 / 弹幕输入框一起淡出；
   // 暂停、拖拽进度、缓冲/卡顿、出错或正在输入弹幕时不收起（参考 B 站/YouTube 全屏播放器的行为）。
@@ -2013,10 +2122,11 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
         {/* ---------- 播放器 ---------- */}
         <section className="w-player" aria-label="一起看播放器">
           <div
-            className={`stage${watch ? '' : ' idle'}${watch && !watch.playing ? ' paused' : ''}${isFs && fsIdle ? ' fs-idle' : ''}${cssFs ? ' fs-css' : ''}${rotFs ? ' fs-rot' : ''}`}
+            className={`stage${watch ? '' : ' idle'}${watch && !watch.playing ? ' paused' : ''}${isFs && fsIdle ? ' fs-idle' : ''}${cssFs ? ' fs-css' : ''}${fsLand ? ' fs-land' : ''}${rotFs ? ' fs-rot' : ''}`}
             style={stageStyle}
             ref={stageRef}
-            data-rot={rotFs ? '1' : '0'}
+            data-rot={rotFs ? '1' : sysRot ? 'sys' : '0'}
+            data-land={fsLand ? '1' : '0'}
           >
             <video
               ref={videoRef}
@@ -2204,13 +2314,13 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
                     </div>
                   </>
                 ) : null}
-                {portraitVp || rotFs ? (
+                {portraitVp || rotFs || sysRot ? (
                   <button
-                    className={`iconbtn ghost rotbtn${rotFs ? ' on' : ''}`}
+                    className={`iconbtn ghost rotbtn${rotFs || sysRot ? ' on' : ''}`}
                     type="button"
-                    title={rotFs ? '转回竖屏方向' : '旋转屏幕（横屏全屏，把手机横过来看）'}
-                    aria-label={rotFs ? '转回竖屏方向' : '旋转屏幕'}
-                    aria-pressed={rotFs}
+                    title={rotFs || sysRot ? '转回竖屏方向' : '旋转屏幕（横屏全屏，把手机横过来看）'}
+                    aria-label={rotFs || sysRot ? '转回竖屏方向' : '旋转屏幕'}
+                    aria-pressed={rotFs || sysRot}
                     onClick={toggleRotate}
                   >
                     <IcoRotate />
