@@ -200,7 +200,16 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
     if (!user) return;
     if (!(await getMembership(user.id))) return reply.code(400).send({ error: '请先创建或加入书房' });
     try {
-      return await getLines(String(req.query?.token || ''));
+      const probe = req.query?.probe === '1' || req.query?.probe === 'true';
+      const force = req.query?.refresh === '1' || req.query?.refresh === 'true';
+      const focus = String(req.query?.focus || '');
+      const out = await getLines(String(req.query?.token || ''), { force, probe, focus });
+      if (process.env.WATCH_DEBUG && probe) {
+        const cnt = {};
+        for (const l of out.lines) if (l.health) cnt[l.health.status] = (cnt[l.health.status] || 0) + 1;
+        console.log(`[watch:debug] lines probe token=${String(req.query?.token || '').slice(0, 16)} force=${force} -> ${JSON.stringify(cnt)}`);
+      }
+      return out;
     } catch (err) {
       const status = err instanceof WatchError ? err.status : 502;
       return reply.code(status).send({ error: err instanceof WatchError ? err.message : '线路列表暂时读不出来，请稍后重试' });

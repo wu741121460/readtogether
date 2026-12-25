@@ -23,6 +23,13 @@ interface WatchEpisode {
   token: string;
 }
 
+type LineHealth = {
+  status: 'fast' | 'ok' | 'slow' | 'dead' | 'unknown';
+  kbps?: number;
+  pingMs?: number | null;
+  detail?: string;
+};
+
 interface WatchLine {
   key: string;
   label: string;
@@ -31,6 +38,48 @@ interface WatchLine {
   selected?: boolean;
   official?: boolean;
   quality?: string;
+  health?: LineHealth;
+}
+
+const LINE_HEALTH_BADGE: Record<string, { cls: string; text: string }> = {
+  fast: { cls: 'ok', text: '流畅' },
+  ok: { cls: 'ok', text: '可用' },
+  slow: { cls: 'warn', text: '较慢' },
+  dead: { cls: 'bad', text: '不可用' },
+};
+
+function fmtKbps(kbps?: number): string {
+  const n = Number(kbps) || 0;
+  if (n <= 0) return '';
+  return n >= 1024 ? `${(n / 1024).toFixed(1)} MB/s` : `${n} KB/s`;
+}
+
+function lineHealthBadge(l: WatchLine): { cls: string; text: string } | null {
+  if (l.official) return null;
+  const st = l.health?.status;
+  return st ? LINE_HEALTH_BADGE[st] || null : null;
+}
+
+function lineHealthDesc(l: WatchLine): string {
+  if (l.official || !l.health) return '';
+  const h = l.health;
+  const sp = fmtKbps(h.kbps);
+  if (h.status === 'dead') return ' · 当前不可用';
+  if (h.status === 'slow') return ` · 较慢${sp ? `（${sp}）` : ''}`;
+  if (h.status === 'fast' || h.status === 'ok') return sp ? ` · 实测 ${sp}` : '';
+  return '';
+}
+
+function lineHealthTitle(l: WatchLine): string {
+  if (l.official || !l.health) return '';
+  const h = l.health;
+  const sp = fmtKbps(h.kbps);
+  if (h.status === 'dead') return `测速不可用${h.detail ? `：${h.detail}` : ''}`;
+  if (h.status === 'slow') return `实测较慢${sp ? `（约 ${sp}）` : ''}，建议换用上方流畅线路`;
+  if (h.status === 'fast' || h.status === 'ok') {
+    return `实测${h.status === 'fast' ? '流畅' : '可用'}${sp ? `（约 ${sp}` : '（'}${h.pingMs ? `，首字节 ${h.pingMs}ms` : ''}）`;
+  }
+  return '暂未测速';
 }
 
 interface WatchDetail {
@@ -276,6 +325,9 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   /* ------------------------------ 观看状态 ------------------------------ */
   const [watch, setWatch] = useState<WatchState | null>(null);
   const watchRef = useRef<WatchState | null>(null);
+  // 当前第三方线路实测偏慢/不可用时的换线建议（仅当存在更快的可用线路时出现）
+  const [lineHint, setLineHint] = useState<{ token: string; lineKey: string; targetKey: string; targetLabel: string } | null>(null);
+  const lineHintDismissRef = useRef('');
   const offsetRef = useRef(0); // 服务器时间 - 本地时间
   const mediaKeyRef = useRef('');
   const readyKeyRef = useRef('');
@@ -702,6 +754,71 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   );
   switchFallbackRef.current = (manual: boolean) => {
     void switchToFallbackLine(manual);
+  };
+
+  // 当前在播第三方 m3u8 线路时，后台拉一次线路测速：若当前线实测偏慢/不可用且有更快的健康线路，
+  // 在播放器下方给出「换到 X」建议（点击即两端同步换线，可忽略；换线/换集后自动重新判断）
+  const watchToken = watch?.episodeToken || '';
+  const watchLineKey = watch?.lineKey || '';
+  const watchLineKind = watch?.lineKind || '';
+  useEffect(() => {
+    if (!watchToken || !watchLineKey || watchLineKind !== 'm3u8') {
+      setLineHint(null);
+      return;
+    }
+    let alive = true;
+    // 只测当前在播线路（focus）：结果最快返回，不必等所有线路测完
+    api<{ lines: WatchLine[] }>(`/api/watch/lines?token=${encodeURIComponent(watchToken)}&probe=1&focus=${encodeURIComponent(watchLineKey)}`)
+      .then((r) => {
+        if (!alive) return;
+        const lines = r.lines || [];
+        const cur = lines.find((l) => l.key === watchLineKey);
+        const st = cur?.health?.status;
+        if (!cur || (st !== 'slow' && st !== 'dead')) {
+          setLineHint(null);
+          return;
+        }
+        // 优先官方线（列表已把官方推荐线排在最前）；没有官方线时选实测流畅/可用的其它直链
+        const target =
+          lines.find((l) => l.official && l.key !== watchLineKey) ||
+          lines.find((l) => l.key !== watchLineKey && (l.health?.status === 'fast' || l.health?.status === 'ok'));
+        if (!target) {
+          setLineHint(null);
+          return;
+        }
+        if (lineHintDismissRef.current === `${watchToken}|${watchLineKey}`) return;
+        setLineHint({ token: watchToken, lineKey: watchLineKey, targetKey: target.key, targetLabel: target.label });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [watchToken, watchLineKey, watchLineKind]);
+
+  const switchToSuggestedLine = useCallback(async () => {
+    const s = watchRef.current;
+    const h = lineHint;
+    if (!s || !h || h.token !== s.episodeToken || h.lineKey !== s.lineKey || switchBusyRef.current) return;
+    switchBusyRef.current = true;
+    try {
+      const pos = expectedOf(s);
+      const st = await control({ action: 'line', lineKey: h.targetKey, position: pos });
+      if (!st) return;
+      const name = st.lineLabel || h.targetLabel || '新线路';
+      if (st.lineKey !== h.targetKey) toast(`这条线路不可用，已回退到 ${name} · 两端同步`);
+      else toast(`已换到 ${name} · 两端同步`);
+      setLineHint(null);
+    } catch (err) {
+      toast(errText(err, '换线路没有成功，请稍后再试'));
+    } finally {
+      switchBusyRef.current = false;
+    }
+  }, [control, expectedOf, lineHint, toast]);
+
+  const dismissLineHint = () => {
+    if (!lineHint) return;
+    lineHintDismissRef.current = `${lineHint.token}|${lineHint.lineKey}`;
+    setLineHint(null);
   };
 
   // 首屏：拉取当前观看状态（有人已经在放，进来就能直接看）
@@ -1740,10 +1857,13 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     work: WatchDetail | null;
     lines: WatchLine[];
     linesLoading: boolean;
+    probing: boolean;
+    probed: boolean;
     episode: number;
     episodeToken: string;
     lineKey: string;
   } | null>(null);
+  const probeSeqRef = useRef(0);
 
   const closeExpand = () => {
     selIdRef.current = null;
@@ -1754,6 +1874,29 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
   const pickDefaultLine = (lines: WatchLine[], wanted: string): string => {
     if (wanted && lines.some((l) => l.key === wanted)) return wanted;
     return lines.find((l) => l.selected)?.key || lines.find((l) => l.official)?.key || lines[0]?.key || '';
+  };
+
+  // 后台测速：对当前集的线路做健康检查（服务端实测第三方直链速度并排序），完成后更新列表与徽标；
+  // 不打断用户已选线路（只有所选线路已不在新列表里时才回退到默认推荐线）。refresh=true 强制回源重取并重新测速。
+  const probeLinesFor = (workId: string, token: string, refresh = false) => {
+    if (!workId || !token) return;
+    const seq = ++probeSeqRef.current;
+    setExp((prev) => (prev && prev.episodeToken === token ? { ...prev, probing: true } : prev));
+    api<{ lines: WatchLine[]; probedAt?: number }>(`/api/watch/lines?token=${encodeURIComponent(token)}&probe=1${refresh ? '&refresh=1' : ''}`)
+      .then((r) => {
+        if (seq !== probeSeqRef.current || selIdRef.current !== workId) return;
+        const nextLines = (r.lines || []).filter((l) => l && l.key);
+        if (!nextLines.length) return;
+        setExp((prev) => {
+          if (!prev || prev.episodeToken !== token) return prev;
+          const keep = nextLines.some((l) => l.key === prev.lineKey) ? prev.lineKey : pickDefaultLine(nextLines, '');
+          return { ...prev, lines: nextLines, lineKey: keep, probing: false, probed: true };
+        });
+      })
+      .catch(() => {
+        if (seq !== probeSeqRef.current) return;
+        setExp((prev) => (prev && prev.episodeToken === token ? { ...prev, probing: false } : prev));
+      });
   };
 
   const openCard = async (work: WatchWork) => {
@@ -1767,7 +1910,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     const sameWork = !!cur && cur.workId === work.id;
     const ep = sameWork && cur ? cur.episode : 1;
     const epTok = sameWork && cur ? cur.episodeToken : '';
-    setExp({ loading: true, error: '', work: null, lines: [], linesLoading: true, episode: ep, episodeToken: epTok, lineKey: sameWork && cur ? cur.lineKey : '' });
+    setExp({ loading: true, error: '', work: null, lines: [], linesLoading: true, probing: false, probed: false, episode: ep, episodeToken: epTok, lineKey: sameWork && cur ? cur.lineKey : '' });
     try {
       const d = await fetchDetail(work.id);
       if (selIdRef.current !== work.id) return;
@@ -1790,14 +1933,17 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
               episodeToken: epObj.token,
               lines,
               linesLoading: false,
+              probing: false,
+              probed: false,
               lineKey: pickDefaultLine(lines, prev.lineKey),
               error: lines.length ? '' : '没有取到可用线路，请稍后再试',
             }
           : prev,
       );
+      if (lines.length) probeLinesFor(work.id, epObj.token);
     } catch (err) {
       if (selIdRef.current === work.id) {
-        setExp((prev) => (prev ? { ...prev, loading: false, linesLoading: false, error: errText(err, '选集读取失败') } : prev));
+        setExp((prev) => (prev ? { ...prev, loading: false, linesLoading: false, probing: false, error: errText(err, '选集读取失败') } : prev));
       }
     }
   };
@@ -1807,7 +1953,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     const curWork = exp?.work;
     if (!curWork || !workId || !epObj?.token) return;
     const prevLine = exp.lineKey;
-    setExp((prev) => (prev ? { ...prev, episode: epObj.number, episodeToken: epObj.token, linesLoading: true, error: '' } : prev));
+    setExp((prev) => (prev ? { ...prev, episode: epObj.number, episodeToken: epObj.token, linesLoading: true, probing: false, probed: false, error: '' } : prev));
     try {
       const r = await api<{ lines: WatchLine[] }>(`/api/watch/lines?token=${encodeURIComponent(epObj.token)}`);
       if (selIdRef.current !== workId) return;
@@ -1819,13 +1965,16 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
           ...prev,
           lines,
           linesLoading: false,
+          probing: false,
+          probed: false,
           lineKey: pickDefaultLine(lines, prevLine),
           error: lines.length ? '' : '没有取到可用线路，请稍后再试',
         };
       });
+      if (lines.length) probeLinesFor(workId, epObj.token);
     } catch (err) {
       if (selIdRef.current === workId) {
-        setExp((prev) => (prev && prev.episodeToken === epObj.token ? { ...prev, linesLoading: false, error: errText(err, '线路读取失败') } : prev));
+        setExp((prev) => (prev && prev.episodeToken === epObj.token ? { ...prev, linesLoading: false, probing: false, error: errText(err, '线路读取失败') } : prev));
       }
     }
   };
@@ -2261,24 +2410,29 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
                 ) : exp.lines.length === 0 ? (
                   <div className="ex-state err">{exp.error || '暂时没有可用线路'}</div>
                 ) : (
-                  exp.lines.map((l) => (
-                    <button
-                      key={l.key}
-                      type="button"
-                      className={`src${exp.lineKey === l.key ? ' on' : ''}`}
-                      title={`${l.label} · ${l.kind === 'm3u8' ? '第三方 m3u8 直连' : '官方线路 MP4'}`}
-                      onClick={() => pickLine(l.key)}
-                    >
-                      <span className="radio" />
-                      <span className="sname">
-                        <b>{l.label}</b>
-                        <span className="sd">{l.kind === 'm3u8' ? '第三方备用线路 · m3u8 直连' : `官方线路 · ${l.quality || '高清'} · MP4`}</span>
-                      </span>
-                      <span className="st">
-                        {l.selected ? <span className="badge ok">推荐</span> : l.official ? <span className="badge ok">官方</span> : <span className="badge mut">备用</span>}
-                      </span>
-                    </button>
-                  ))
+                  exp.lines.map((l) => {
+                    const hb = lineHealthBadge(l);
+                    const hTitle = lineHealthTitle(l);
+                    return (
+                      <button
+                        key={l.key}
+                        type="button"
+                        className={`src${exp.lineKey === l.key ? ' on' : ''}`}
+                        title={`${l.label} · ${l.kind === 'm3u8' ? '第三方 m3u8 直连' : '官方线路 MP4'}${hTitle ? ` · ${hTitle}` : ''}`}
+                        onClick={() => pickLine(l.key)}
+                      >
+                        <span className="radio" />
+                        <span className="sname">
+                          <b>{l.label}</b>
+                          <span className="sd">{l.kind === 'm3u8' ? `第三方备用线路 · m3u8 直连${lineHealthDesc(l)}` : `官方线路 · ${l.quality || '高清'} · MP4`}</span>
+                        </span>
+                        <span className="st">
+                          {hb ? <span className={`badge ${hb.cls}`}>{hb.text}</span> : null}
+                          {l.selected ? <span className="badge ok">推荐</span> : l.official ? <span className="badge ok">官方</span> : <span className="badge mut">备用</span>}
+                        </span>
+                      </button>
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -2288,9 +2442,22 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
                 {exp.error && !exp.linesLoading
                   ? exp.error
                   : exp.lines.length
-                    ? `已选：${epLabelOf(work, exp.episodeToken)} · ${exp.lines.find((l) => l.key === exp.lineKey)?.label || ''}（共 ${exp.lines.length} 条线路）`
+                    ? `已选：${epLabelOf(work, exp.episodeToken)} · ${exp.lines.find((l) => l.key === exp.lineKey)?.label || ''}（共 ${exp.lines.length} 条线路${exp.probing ? ' · 正在实测各线路速度…' : exp.probed ? ' · 已按实测速度排序' : ''}）`
                     : '选好集数与线路后，这块屏幕会对书房里的两个人同时起播'}
               </div>
+              {exp.lines.length && !exp.linesLoading ? (
+                <button
+                  type="button"
+                  className="probe-btn"
+                  disabled={exp.probing}
+                  title="重新向源站拉取最新线路并实测各条线路的速度（流畅/可用/较慢/不可用）"
+                  onClick={() => {
+                    if (selId && exp.episodeToken) probeLinesFor(selId, exp.episodeToken, true);
+                  }}
+                >
+                  {exp.probing ? '测速中…' : '重新测速'}
+                </button>
+              ) : null}
             </div>
           </>
         )}
@@ -2588,6 +2755,19 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
               <span className={`live-dot${watch ? (watch.playing ? ' ok' : ' warn') : ''}`} />
               <span className="n-main">{nowMain}</span>
             </div>
+            {watch && lineHint && lineHint.token === watch.episodeToken && lineHint.lineKey === watch.lineKey ? (
+              <span className="linehint">
+                <button
+                  type="button"
+                  className="lh-go"
+                  onClick={switchToSuggestedLine}
+                  title="当前第三方线路实测偏慢，切换到更快的线路（两端同步）"
+                >
+                  当前线路偏慢 · 换到「{lineHint.targetLabel}」
+                </button>
+                <button type="button" className="lh-x" aria-label="忽略换线建议" title="忽略" onClick={dismissLineHint}>×</button>
+              </span>
+            ) : null}
             <span className="meta-sp" />
             <span className="meta-note">{watch ? '进度以书房服务器时间为准，两端自动对齐' : '片源来自 kanju42.com，播放时两端各自直连 CDN'}</span>
           </div>

@@ -1551,6 +1551,17 @@ body.watch-css-fs #snack { z-index: 10001; }
 .watch-view .badge { display: inline-block; font-size: 10.5px; padding: 2px 8px; border-radius: 999px; font-weight: 500; white-space: nowrap; }
 .watch-view .badge.ok { background: rgba(47, 139, 130, 0.13); color: #1f6b63; }
 .watch-view .badge.mut { background: rgba(90, 70, 45, 0.08); color: #8d8274; }
+.watch-view .badge.warn { background: rgba(224, 147, 47, 0.16); color: #8f5a12; }
+.watch-view .badge.bad { background: rgba(180, 60, 50, 0.12); color: #9a2f26; }
+.watch-view .probe-btn { border: 1px solid var(--line-soft); background: rgba(255, 253, 248, 0.85); color: #5b5044; font-size: 11.5px; padding: 4px 10px; border-radius: 999px; cursor: pointer; font-family: inherit; white-space: nowrap; flex: none; }
+.watch-view .probe-btn:hover:not(:disabled) { border-color: rgba(180, 84, 50, 0.35); color: #9a4526; }
+.watch-view .probe-btn:disabled { opacity: 0.55; cursor: default; }
+/* 当前第三方线路偏慢时的换线建议胶囊（播放器下方状态栏内） */
+.watch-view .linehint { display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 100%; }
+.watch-view .lh-go { border: 1px solid rgba(180, 84, 50, 0.35); background: rgba(180, 84, 50, 0.08); color: #9a4526; font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 999px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; font-family: inherit; }
+.watch-view .lh-go:hover { background: rgba(180, 84, 50, 0.16); }
+.watch-view .lh-x { border: 0; background: transparent; color: var(--muted); font-size: 14px; line-height: 1; cursor: pointer; padding: 2px 5px; border-radius: 6px; font-family: inherit; flex: none; }
+.watch-view .lh-x:hover { background: rgba(90, 70, 45, 0.08); color: #4f463c; }
 .watch-view .ex-act { display: flex; align-items: center; gap: 12px; margin-top: 8px; padding-top: 12px; border-top: 1px solid rgba(90, 70, 45, 0.1); flex-wrap: wrap; }
 .watch-view .btn-primary { background: linear-gradient(180deg, #c0603a, #a8491f); color: #fff8ee; border: 0; border-radius: 999px; padding: 9px 18px; font-size: 13px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 18px rgba(180, 84, 50, 0.28); font-family: inherit; }
 .watch-view .btn-primary:hover { filter: brightness(1.05); }

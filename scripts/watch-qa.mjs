@@ -584,6 +584,44 @@ await group('A09', '综艺选集（同号多集/长标题/分页）、线路完�
   check('A09', '源站 404 → 404 且文案说明「没有这部片或这一集」并给出换片/刷新建议', e404.status === 404 && /（404）/.test(e404.json?.error || '') && /(换一部片|刷新片库)/.test(e404.json?.error || ''), `status=${e404.status} error=${e404.json?.error}`);
 });
 
+await group('A11', '线路测速与排序：/api/watch/lines?probe=1 标出 流畅/较慢/不可用 并重排；官方受限时默认挑最快的健康直链', async () => {
+  const t0 = nowMs();
+  const r = await call(linCookie, 'GET', '/api/watch/lines?token=tok-w-probe-1&probe=1');
+  const ms = nowMs() - t0;
+  const lines = r.json?.lines || [];
+  const official = lines.filter((l) => l.official);
+  const alts = lines.filter((l) => !l.official);
+  const byLabel = Object.fromEntries(alts.map((l) => [l.label, l]));
+  results.info.probeLines = { ms, status: r.status, order: lines.map((l) => `${l.label}:${l.health?.status || '-'}:${l.health?.kbps || 0}`), probedAt: r.json?.probedAt };
+  check('A11', '线路列表完整（1 官方 + 3 直链）且带 probedAt', r.status === 200 && official.length === 1 && alts.length === 3 && Number(r.json?.probedAt) > 0, `status=${r.status} official=${official.length} alt=${alts.length} probedAt=${r.json?.probedAt}`);
+  check('A11', '测速结果：快线路=fast、慢线路=slow、404 坏线路=dead', byLabel['快线路']?.health?.status === 'fast' && byLabel['慢线路']?.health?.status === 'slow' && byLabel['坏线路（404）']?.health?.status === 'dead', alts.map((l) => `${l.label}=${l.health?.status}/${l.health?.kbps}KB/s`).join(' | '));
+  check('A11', '排序：官方推荐线仍第一；直链按 快线路 → 慢线路 → 坏线路（坏线沉底）', lines[0]?.official === true && lines[0]?.selected === true && alts.map((l) => l.label).join('>') === '快线路>慢线路>坏线路（404）', lines.map((l) => l.label).join(' > '));
+  const r2 = await call(linCookie, 'GET', '/api/watch/lines?token=tok-w-probe-1&probe=1');
+  check('A11', '5 分钟内重复测速命中缓存（probedAt 不变、响应很快）', r2.status === 200 && r2.json?.probedAt === r.json?.probedAt && nowMs() - t0 < 12000, `p1=${r.json?.probedAt} p2=${r2.json?.probedAt}`);
+  const r3 = await call(linCookie, 'GET', '/api/watch/lines?token=tok-w-probe-1');
+  const a3 = (r3.json?.lines || []).filter((l) => !l.official);
+  check('A11', '不带 probe 的线路请求也会附带已缓存的测速结果并保持排序', a3.map((l) => l.label).join('>') === '快线路>慢线路>坏线路（404）' && a3[0]?.health?.status === 'fast' && a3[2]?.health?.status === 'dead', a3.map((l) => `${l.label}=${l.health?.status}`).join(' | '));
+
+  // 官方线需登录（401）：默认起播应跳过坏线/慢线，直接选实测最快的健康直链（已有测速缓存）
+  mock.state.officialLoginRequired = true;
+  const st1 = await call(linCookie, 'POST', '/api/watch/control', { action: 'start', workId: 'w-probe', episode: 1, episodeToken: 'tok-w-probe-1' });
+  const s1 = st1.json?.state;
+  check('A11', '官方线 401 且已有测速结果：默认起播直接选最快的健康直链（快线路），不落到排在前面的坏线', st1.status === 200 && s1?.lineKey === 'altfast:m3u8' && s1?.lineKind === 'm3u8' && s1?.lineLabel === '快线路' && /\/probe\/fast\/index\.m3u8/.test(String(s1?.url || '')), `status=${st1.status} line=${s1?.lineKey}/${s1?.lineLabel} err=${st1.json?.error || ''}`);
+
+  // 新的一集没有测速缓存：官方线 401 时先现场测速（含 3s 慢线超时）再挑最快的健康直链
+  const t1 = nowMs();
+  const st2 = await call(linCookie, 'POST', '/api/watch/control', { action: 'start', workId: 'w-probe', episode: 2, episodeToken: 'tok-w-probe-2' });
+  const ms2 = nowMs() - t1;
+  const s2 = st2.json?.state;
+  check('A11', '官方线 401 且无测速缓存：先现场测速再选线，仍选中最快的健康直链（快线路，避开坏线/慢线）', st2.status === 200 && s2?.lineKey === 'altfast:m3u8' && s2?.lineLabel === '快线路' && /\/probe\/fast\/index\.m3u8/.test(String(s2?.url || '')) && ms2 >= 1500, `status=${st2.status} ${ms2}ms line=${s2?.lineKey}/${s2?.lineLabel} err=${st2.json?.error || ''}`);
+  mock.state.officialLoginRequired = false;
+
+  // 用户明确指定的直链仍原样生效（不被测速排序覆盖）
+  const st3 = await call(linCookie, 'POST', '/api/watch/control', { action: 'line', lineKey: 'altslow:m3u8', position: 0 });
+  const s3 = st3.json?.state;
+  check('A11', '用户明确指定第三方直链时仍原样使用所选线路（不被测速排序覆盖）', st3.status === 200 && s3?.lineKey === 'altslow:m3u8' && s3?.lineLabel === '慢线路', `status=${st3.status} line=${s3?.lineKey}/${s3?.lineLabel}`);
+});
+
 /* ============================== 浏览器前重置：清观看状态并重启服务（清空源站适配缓存） ============================== */
 clearWatchTables();
 mock.state.slowAMs = 0;

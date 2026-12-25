@@ -333,7 +333,233 @@ function mapLine(o, i) {
   };
 }
 
-export async function getLines(episodeToken, { force = false } = {}) {
+/* ------------------------------ 线路测速（第三方直链健康度） ------------------------------ */
+
+// 第三方 m3u8 线路质量参差不齐：实测不少只有 20~150KB/s（卡顿的根源），个别分片 404 或整条超时。
+// 这里在服务端并行探测每条直链「播放列表 → 首条分片」的响应与吞吐，按实测结果排序并标注：
+//   fast(流畅) / ok(可用) / slow(较慢) / dead(不可用，播放列表或分片 4xx) / unknown(超时/网络失败，测不准)
+// 官方线路（ticket）不在此探测（避免额外 resolve-line 调用与延迟），排序时默认优先、视为可靠。
+const HEALTH_TTL = 5 * 60 * 1000;
+const PROBE_PLAYLIST_TIMEOUT = 2500;
+const PROBE_SEG_TIMEOUT = 2200;
+const PROBE_MAX_BYTES = 64 * 1024;
+const PROBE_CONCURRENCY = 14;
+const PROBE_BUDGET = 8500;
+const healthStore = new Map(); // token -> { at, map: Map<`${key}|${url}` -> health> }
+const healthInflight = new Map();
+
+function healthKey(l) {
+  return `${l.key}|${l.url || ''}`;
+}
+
+function healthRank(status) {
+  return status === 'fast' ? 0 : status === 'ok' ? 1 : status === 'slow' ? 3 : status === 'dead' ? 4 : 2;
+}
+
+/** 读取 url 的前若干字节并测 TTFB / 吞吐（超时前读到部分数据也按已读字节估算，用于识别慢线） */
+async function readFirstBytes(url, { maxBytes = PROBE_MAX_BYTES, timeoutMs = PROBE_SEG_TIMEOUT } = {}) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const t0 = Date.now();
+  let bytes = 0;
+  let firstByteAt = 0;
+  let http = 0;
+  try {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': UA, Accept: '*/*' },
+      signal: ctl.signal,
+      redirect: 'follow',
+    });
+    http = res.status;
+    if (!res.ok) {
+      try {
+        ctl.abort();
+      } catch {}
+      return { ok: false, http, status: 'http', ms: Date.now() - t0 };
+    }
+    const reader = res.body?.getReader();
+    if (reader) {
+      while (bytes < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!firstByteAt) firstByteAt = Date.now();
+        bytes += value?.length || 0;
+        if (bytes >= maxBytes) {
+          try {
+            reader.cancel().catch(() => {});
+          } catch {}
+          break;
+        }
+      }
+    }
+    const total = Date.now() - t0;
+    if (!bytes) return { ok: false, http, status: 'empty', ms: total };
+    return { ok: true, http, bytes, ttfbMs: Math.max(1, firstByteAt - t0), ms: total };
+  } catch (e) {
+    const total = Date.now() - t0;
+    if (bytes > 0) return { ok: true, http, bytes, ttfbMs: Math.max(1, firstByteAt - t0), ms: total };
+    return { ok: false, http, status: e?.name === 'AbortError' || e?.name === 'TimeoutError' ? 'timeout' : 'neterr', ms: total };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 探测单条第三方直链：播放列表（含 master → 清晰度子列表）→ 首条分片前 160KB */
+async function probeDirectLine(l) {
+  const checkedAt = Date.now();
+  const url = String(l.url || '');
+  if (!url) return { status: 'dead', kbps: 0, pingMs: null, detail: '无地址', checkedAt };
+  let mediaUrl = url;
+  let mediaText = '';
+  let plMs = 0;
+  try {
+    const tPl = Date.now();
+    const res = await fetch(url, {
+      headers: { 'User-Agent': UA, Accept: '*/*' },
+      signal: AbortSignal.timeout(PROBE_PLAYLIST_TIMEOUT),
+      redirect: 'follow',
+    });
+    plMs = Date.now() - tPl;
+    if (!res.ok) {
+      const dead = res.status >= 400 && res.status < 500;
+      return { status: dead ? 'dead' : 'unknown', kbps: 0, pingMs: null, detail: `播放列表 HTTP ${res.status}`, checkedAt };
+    }
+    mediaText = await res.text();
+  } catch {
+    return { status: 'unknown', kbps: 0, pingMs: null, detail: '播放列表超时或连接失败', checkedAt };
+  }
+  let rows = mediaText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  if (!rows.length) return { status: 'dead', kbps: 0, pingMs: null, detail: '播放列表为空', checkedAt };
+  if (rows.some((s) => s.startsWith('#EXT-X-STREAM-INF'))) {
+    const idx = rows.findIndex((s) => s.startsWith('#EXT-X-STREAM-INF'));
+    const variant = rows.slice(idx + 1).find((s) => !s.startsWith('#'));
+    if (variant) {
+      try {
+        mediaUrl = new URL(variant, url).href;
+        const res2 = await fetch(mediaUrl, {
+          headers: { 'User-Agent': UA, Accept: '*/*' },
+          signal: AbortSignal.timeout(PROBE_PLAYLIST_TIMEOUT),
+          redirect: 'follow',
+        });
+        if (!res2.ok) {
+          const dead = res2.status >= 400 && res2.status < 500;
+          return { status: dead ? 'dead' : 'unknown', kbps: 0, pingMs: null, detail: `清晰度列表 HTTP ${res2.status}`, checkedAt };
+        }
+        mediaText = await res2.text();
+        rows = mediaText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      } catch {
+        return { status: 'unknown', kbps: 0, pingMs: null, detail: '清晰度列表超时或连接失败', checkedAt };
+      }
+    }
+  }
+  const segs = rows.filter((s) => !s.startsWith('#'));
+  if (!segs.length) return { status: 'dead', kbps: 0, pingMs: null, detail: '没有分片', checkedAt };
+  let segUrl;
+  try {
+    segUrl = new URL(segs[0], mediaUrl).href;
+  } catch {
+    return { status: 'dead', kbps: 0, pingMs: null, detail: '分片地址无效', checkedAt };
+  }
+  const r = await readFirstBytes(segUrl, { maxBytes: PROBE_MAX_BYTES, timeoutMs: PROBE_SEG_TIMEOUT });
+  if (!r.ok) {
+    const dead = r.http >= 400 && r.http < 500;
+    return {
+      status: dead ? 'dead' : 'unknown',
+      kbps: 0,
+      pingMs: null,
+      detail: r.http ? `分片 HTTP ${r.http}` : r.status === 'timeout' ? '分片超时' : '分片读取失败',
+      checkedAt,
+    };
+  }
+  const kbps = Math.max(1, Math.round(r.bytes / Math.max(0.05, r.ms / 1000) / 1024));
+  const ttfb = r.ttfbMs || 0;
+  const status = kbps >= 1500 && ttfb <= 1200 ? 'fast' : kbps >= 320 ? 'ok' : 'slow';
+  return { status, kbps, pingMs: ttfb, playlistMs: plMs, detail: '', checkedAt };
+}
+
+async function probeLinesFor(token, lines, { force = false, onlyKey = '' } = {}) {
+  const targets = lines.filter((l) => l.mode === 'direct' && l.url);
+  if (!targets.length) return { at: Date.now(), map: new Map() };
+  const prev = healthStore.get(token);
+  const baseMap = new Map(prev?.map || []);
+  const now = Date.now();
+  const queue = targets.filter((l) => {
+    if (onlyKey && l.key !== onlyKey) return false;
+    const old = baseMap.get(healthKey(l));
+    return force || !old || now - (old.checkedAt || 0) > HEALTH_TTL;
+  });
+  if (!queue.length) return prev || { at: now, map: baseMap };
+  const flightKey = onlyKey ? `${token}|f:${onlyKey}` : token;
+  if (healthInflight.has(flightKey)) return healthInflight.get(flightKey);
+  const job = (async () => {
+    const map = baseMap;
+    let idx = 0;
+    const worker = async () => {
+      while (idx < queue.length) {
+        const l = queue[idx++];
+        let h;
+        try {
+          h = await probeDirectLine(l);
+        } catch {
+          h = { status: 'unknown', kbps: 0, pingMs: null, detail: '测速异常', checkedAt: Date.now() };
+        }
+        map.set(healthKey(l), h);
+      }
+    };
+    let budgetTimer;
+    const all = Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, queue.length) }, worker))
+      .then(() => {
+        clearTimeout(budgetTimer);
+        const entry = { at: Date.now(), map };
+        healthStore.set(token, entry);
+        if (healthStore.size > 200) {
+          for (const [k, v] of [...healthStore.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, 40)) healthStore.delete(k);
+        }
+        healthInflight.delete(flightKey);
+        return entry;
+      })
+      .catch(() => {
+        clearTimeout(budgetTimer);
+        healthInflight.delete(flightKey);
+        return { at: Date.now(), map };
+      });
+    // 整体预算：超过预算先返回已测到的结果（其余线路按未测速处理），后台继续完成并回填缓存
+    const budget = new Promise((resolve) => {
+      budgetTimer = setTimeout(() => resolve({ at: Date.now(), map }), PROBE_BUDGET);
+      if (typeof budgetTimer.unref === 'function') budgetTimer.unref();
+    });
+    return Promise.race([all, budget]);
+  })();
+  healthInflight.set(flightKey, job);
+  return job;
+}
+
+/** 给线路挂上测速结果并排序：官方线在前（推荐优先），第三方直链按 实测流畅→可用→未测→较慢→不可用 排序 */
+function attachHealth(rawLines, entry) {
+  const map = entry?.map;
+  const withHealth = rawLines.map((l) => {
+    const h = l.mode === 'direct' && map ? map.get(healthKey(l)) : null;
+    if (!h) return { ...l };
+    return { ...l, health: { status: h.status, kbps: h.kbps || 0, pingMs: h.pingMs ?? null, detail: h.detail || '' } };
+  });
+  const officials = withHealth.filter((l) => l.official);
+  const directs = withHealth.filter((l) => !l.official);
+  if (!directs.some((l) => l.health)) return withHealth;
+  const idxOf = new Map(withHealth.map((l, i) => [l, i]));
+  const sortedDirects = directs.slice().sort((a, b) => {
+    const ra = healthRank(a.health?.status);
+    const rb = healthRank(b.health?.status);
+    if (ra !== rb) return ra - rb;
+    if (ra <= 1) {
+      const d = (b.health?.kbps || 0) - (a.health?.kbps || 0);
+      if (d) return d;
+    }
+    return idxOf.get(a) - idxOf.get(b);
+  });
+  return [...officials, ...sortedDirects];
+}
+
+export async function getLines(episodeToken, { force = false, probe = false, focus = '' } = {}) {
   const token = String(episodeToken || '').trim();
   if (!token || token.length > 400) throw new WatchError('集数标识无效', 400);
   const key = `lines:${token}`;
@@ -364,13 +590,17 @@ export async function getLines(episodeToken, { force = false } = {}) {
     const alt = mapped.filter((l) => !l.official).map((l) => ({ ...l, official: false }));
     return { token, lines: [...official.slice(0, 12), ...alt.slice(0, 28)] };
   }
+  let raw;
   if (force) {
-    // 强制重取（自动重试 / 换线失败后）：绕过 10 分钟线路缓存，用最新结果回填
-    const out = await fetchLines();
-    cacheSet(key, out, 10 * 60 * 1000);
-    return out;
+    // 强制重取（自动重试 / 换线失败 / 手动重新测速）：绕过 10 分钟线路缓存，用最新结果回填
+    raw = await fetchLines();
+    cacheSet(key, raw, 10 * 60 * 1000);
+  } else {
+    raw = await cached(key, 10 * 60 * 1000, fetchLines);
   }
-  return cached(key, 10 * 60 * 1000, fetchLines);
+  let entry = healthStore.get(token);
+  if (probe) entry = await probeLinesFor(token, raw.lines, { force, onlyKey: focus });
+  return { token, lines: attachHealth(raw.lines, entry), probedAt: entry?.at || 0 };
 }
 
 // 官方线路可能因源站策略（例如要求登录源站账号后播放，resolve-line 返回 401 playback_user_session_required）
@@ -419,41 +649,67 @@ async function resolveTicket(l, force) {
  */
 export async function resolvePlay(episodeToken, preferredKey, { force = false } = {}) {
   const token = String(episodeToken || '').trim();
-  const { lines } = await getLines(token, { force });
+  const loaded = await getLines(token, { force });
+  let lines = loaded.lines;
   if (!lines.length) throw new WatchError('这部片暂时没有可用的线路，请换一部片或稍后再试', 404);
-  const preferred = (preferredKey && lines.find((l) => l.key === preferredKey)) || null;
-  const selected = lines.find((l) => l.selected) || lines[0];
-  const loginBlocked = officialLoginBlockedUntil > Date.now();
-  const ordered = [];
-  const add = (l) => {
-    if (l && !ordered.includes(l)) ordered.push(l);
-  };
-  if (preferred) add(preferred);
-  if (!loginBlocked) add(selected);
-  // 直链无需再向源站解析，官方受限或解析失败时优先用它们兜底
-  for (const l of lines) if (l.mode === 'direct') add(l);
-  // 官方线放最后：已知需要登录时只在没有直链可用（或用户明确指定）时才会再尝试
-  for (const l of lines) if (l.mode !== 'direct') add(l);
-
+  const failed = new Set(); // 本轮已尝试失败的官方线路（测速后重试时不再重复 resolve-line）
+  let probedOnce = lines.some((l) => l.mode === 'direct' && l.health);
   let lastErr = null;
-  let officialTries = 0;
-  const hasDirect = lines.some((l) => l.mode === 'direct' && l.url);
-  for (const l of ordered) {
-    if (l.mode === 'direct') {
-      if (l.url) return { url: l.url, kind: l.kind, lineKey: l.key, lineLabel: l.label, expiresAt: null };
+
+  for (let round = 0; round < 2; round++) {
+    const preferred = (preferredKey && lines.find((l) => l.key === preferredKey)) || null;
+    const selected = lines.find((l) => l.selected) || lines[0];
+    const loginBlocked = officialLoginBlockedUntil > Date.now();
+    const directs = lines.filter((l) => l.mode === 'direct' && l.url);
+    const usableDirects = directs.filter((l) => l.health?.status !== 'dead');
+    const officialCount = lines.filter((l) => l.mode !== 'direct').length;
+    const ordered = [];
+    const add = (l) => {
+      if (l && !ordered.includes(l)) ordered.push(l);
+    };
+    if (preferred) add(preferred);
+    if (!loginBlocked) add(selected);
+    // 直链按健康度排序（getLines 已排好：流畅 → 可用 → 未测 → 较慢 → 不可用）
+    for (const l of lines) if (l.mode === 'direct') add(l);
+    // 官方线放最后：已知需要登录时只在没有直链可用（或用户明确指定）时才会再尝试
+    for (const l of lines) if (l.mode !== 'direct') add(l);
+
+    let officialTries = 0;
+    const hasDirect = usableDirects.length > 0;
+    let needProbe = false;
+    for (const l of ordered) {
+      if (failed.has(l.key)) continue;
+      if (l.mode === 'direct') {
+        if (!l.url) continue;
+        // 已知坏线（播放列表/分片 404 等）：只要还有其它直链或官方线可试就跳过，避免默认落到死线
+        if (l.health?.status === 'dead' && (usableDirects.length > 0 || officialCount > 0)) continue;
+        // 非用户明确指定、尚未测速且有多条直链：先测速再挑（避开死线/慢线，优先实测流畅的线）
+        if (l !== preferred && !probedOnce && directs.length > 1) {
+          needProbe = true;
+          break;
+        }
+        return { url: l.url, kind: l.kind, lineKey: l.key, lineLabel: l.label, expiresAt: null };
+      }
+      // 用户明确指定的线路总试一次；有直链兜底时，其余官方线在已确认「需要登录」或已失败 3 次后不再逐个尝试
+      // （没有直链可用时必须把官方线试完，才能给出准确的失败原因）
+      const explicit = l === preferred || (!preferred && l === selected);
+      if (!explicit && hasDirect && (officialLoginBlockedUntil > Date.now() || officialTries >= 3)) continue;
+      officialTries += 1;
+      try {
+        return await resolveTicket(l, force);
+      } catch (e) {
+        failed.add(l.key);
+        lastErr = e;
+        if (e?.code === 'playback_user_session_required') officialLoginBlockedUntil = Date.now() + 5 * 60 * 1000;
+      }
+    }
+    if (needProbe && !probedOnce) {
+      const entry = await probeLinesFor(token, lines, { force: false });
+      lines = attachHealth(lines, entry);
+      probedOnce = true;
       continue;
     }
-    // 用户明确指定的线路总试一次；有直链兜底时，其余官方线在已确认「需要登录」或已失败 3 次后不再逐个尝试
-    // （没有直链可用时必须把官方线试完，才能给出准确的失败原因）
-    const explicit = l === preferred || (!preferred && l === selected);
-    if (!explicit && hasDirect && (officialLoginBlockedUntil > Date.now() || officialTries >= 3)) continue;
-    officialTries += 1;
-    try {
-      return await resolveTicket(l, force);
-    } catch (e) {
-      lastErr = e;
-      if (e?.code === 'playback_user_session_required') officialLoginBlockedUntil = Date.now() + 5 * 60 * 1000;
-    }
+    break;
   }
   if (lastErr) throw lastErr;
   throw new WatchError('这部片暂时没有可用的线路，请换一部片或稍后再试', 404);

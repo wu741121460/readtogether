@@ -31,6 +31,8 @@ const WORKS = [
   { id: 'w-login', title: '测试登录限制', kind: 'series', year: 2026, remarks: '全 3 集', episodeCount: 3 },
   // 纯官方线作品：只有 ticket 线路、没有任何第三方直链，用来验证全部线路都不可用时的错误文案
   { id: 'w-offonly', title: '测试纯官方线', kind: 'movie', year: 2025, remarks: '正片', episodeCount: 1 },
+  // 线路测速专用（默认不出现在片库/搜索里，仅通过接口直接测试）：含 404 坏线、慢线、快线，验证测速排序与默认选线
+  { id: 'w-probe', title: '测试线路测速', kind: 'series', year: 2026, remarks: '全 2 集', episodeCount: 2 },
 ];
 
 // 综艺：同一期号（number）对应多条视频，标题较长 —— 复刻线上综艺选集「同号多集」的数据形态
@@ -109,6 +111,15 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
         { provider_id: 'official-only', play_from: 'backup', label: '官方线路 B', url_kind: 'mp4', url: 'resolve://tOffBackup' },
       ];
     }
+    if (String(token || '').startsWith('tok-w-probe')) {
+      // 坏线故意排在直链第一位：测速排序后应沉底，默认选线应跳过它
+      return [
+        { provider_id: 'official-probe', play_from: 'main', label: '官方线路 A', url_kind: 'mp4', url: 'resolve://tProbeMain', selected: true },
+        { provider_id: 'altdead', play_from: 'm3u8', label: '坏线路（404）', url_kind: 'm3u8', url: `${base}/probe/dead/index.m3u8` },
+        { provider_id: 'altslow', play_from: 'm3u8', label: '慢线路', url_kind: 'm3u8', url: `${base}/probe/slow/index.m3u8` },
+        { provider_id: 'altfast', play_from: 'm3u8', label: '快线路', url_kind: 'm3u8', url: `${base}/probe/fast/index.m3u8` },
+      ];
+    }
     return [
       { provider_id: 'official', play_from: 'main', label: '官方线路 A', url_kind: 'mp4', url: 'resolve://tA', selected: true },
       { provider_id: 'official', play_from: 'backup', label: '官方线路 B', url_kind: 'mp4', url: 'resolve://tB' },
@@ -138,7 +149,7 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
         if (q && state.failSearchStatus) {
           return sendJson(res, state.failSearchStatus, { error: 'mock upstream failure' });
         }
-        const cards = WORKS.filter((w) => !q || w.title.includes(q)).map((w) => ({
+        const cards = WORKS.filter((w) => w.id !== 'w-probe' && (!q || w.title.includes(q))).map((w) => ({
           id: w.id,
           title: w.title,
           year: w.year,
@@ -226,6 +237,39 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
         const tag = ticket.startsWith('tRetry') ? 'R' : ticket === 'tA' ? 'A' : ticket === 'tB' ? 'B' : 'X';
         seq += 1;
         return sendJson(res, 200, { line: { url: `${base}/media/${mediaFile}?line=${tag}&n=${seq}`, url_kind: 'mp4' } });
+      }
+
+      // 线路测速用本地 HLS 样例：快线（立即返回 200KB 分片）、慢线（每 250ms 滴 4KB）、坏线（404）
+      if (req.method === 'GET' && p.startsWith('/probe/')) {
+        const rest = p.slice('/probe/'.length);
+        const playlist = (seg) => `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4.0,\n${seg}\n#EXT-X-ENDLIST\n`;
+        if (rest === 'dead/index.m3u8') {
+          res.writeHead(404, { 'Content-Type': 'text/plain' });
+          return res.end('not found');
+        }
+        if (rest === 'fast/index.m3u8' || rest === 'slow/index.m3u8') {
+          res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
+          return res.end(playlist(rest.startsWith('fast') ? 'fast.ts' : 'slow.ts'));
+        }
+        if (rest === 'fast/fast.ts') {
+          res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Content-Length': String(200 * 1024), 'Cache-Control': 'no-store' });
+          return res.end(Buffer.alloc(200 * 1024, 7));
+        }
+        if (rest === 'slow/slow.ts') {
+          res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store' });
+          const chunk = Buffer.alloc(4096, 3);
+          const iv = setInterval(() => {
+            try {
+              res.write(chunk);
+            } catch {}
+          }, 250);
+          const stop = () => clearInterval(iv);
+          res.on('close', stop);
+          res.on('error', stop);
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        return res.end('not found');
       }
 
       if ((req.method === 'GET' || req.method === 'HEAD') && p.startsWith('/media/')) {
