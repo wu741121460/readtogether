@@ -41,6 +41,77 @@ function sign(pathWithQuery, method, ts, nonce) {
   return crypto.createHmac('sha256', SIGN_KEY).update(msg).digest('hex');
 }
 
+/* --------------------------- 源站匿名会话（访客 Cookie） --------------------------- */
+// 源站对多数剧集（非试看集）要求「有会话」才允许解析官方线路，否则 resolve-line 返回 401 playback_user_session_required。
+// 实测其网页端对每个访客都会自动创建匿名会话：POST /v1/users/anonymous {anonymous_id} → Set-Cookie ai_movie_session，
+// 带上这个 Cookie 后官方线路即可正常解析。这里在服务端按需维护一份匿名会话（不依赖任何个人账号）：
+// 快过期时提前重建；解析官方线路收到 401 时强制重建一次再试；源站若关闭匿名会话，自动退回「直链优先」的原有兜底。
+let anonSession = { cookie: '', exp: 0 };
+let anonSessionInflight = null;
+
+function parseSessionSetCookie(list) {
+  let cookie = '';
+  let exp = 0;
+  for (const sc of list || []) {
+    const m = /(?:^|;\s*)ai_movie_session=([^;]+)/.exec(String(sc || ''));
+    if (!m) continue;
+    cookie = `ai_movie_session=${m[1]}`;
+    const ma = /max-age=(\d+)/i.exec(sc);
+    const ex = /expires=([^;]+)/i.exec(sc);
+    const exMs = ex ? Date.parse(ex[1]) : NaN;
+    exp = ma ? Date.now() + Number(ma[1]) * 1000 : Number.isFinite(exMs) ? exMs : Date.now() + 24 * 3600 * 1000;
+  }
+  return { cookie, exp };
+}
+
+function mintAnonSession() {
+  if (anonSessionInflight) return anonSessionInflight;
+  anonSessionInflight = (async () => {
+    try {
+      const p = '/v1/users/anonymous';
+      const ts = String(Date.now());
+      const nonce = crypto.randomBytes(16).toString('hex');
+      const res = await fetch(ORIGIN + p, {
+        method: 'POST',
+        headers: {
+          'User-Agent': UA,
+          Accept: 'application/json',
+          Origin: ORIGIN,
+          Referer: `${ORIGIN}/`,
+          'X-AI-Movie-Site-Host': 'kanju42.com',
+          'x-ai-movie-timestamp': ts,
+          'x-ai-movie-nonce': nonce,
+          'x-ai-movie-signature': sign(p, 'POST', ts, nonce),
+          ...CLIENT_HEADERS,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ anonymous_id: `web_${crypto.randomUUID()}` }),
+        signal: AbortSignal.timeout(12000),
+      });
+      const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+      await res.text().catch(() => '');
+      const { cookie, exp } = parseSessionSetCookie(setCookies);
+      if (res.ok && cookie) {
+        anonSession = { cookie, exp };
+        officialLoginBlockedUntil = 0; // 拿到可用会话后解除旧的「官方线受限」冷却
+        return cookie;
+      }
+      return '';
+    } catch {
+      return '';
+    } finally {
+      anonSessionInflight = null;
+    }
+  })();
+  return anonSessionInflight;
+}
+
+async function ensureAnonSession({ force = false } = {}) {
+  if (!force && anonSession.cookie && Date.now() < anonSession.exp - 60_000) return anonSession.cookie;
+  if (force) anonSession = { cookie: '', exp: 0 };
+  return mintAnonSession();
+}
+
 async function upstream(pathWithQuery, { method = 'GET', body, timeout = 15000 } = {}) {
   const ts = String(Date.now());
   const nonce = crypto.randomBytes(16).toString('hex');
@@ -55,6 +126,7 @@ async function upstream(pathWithQuery, { method = 'GET', body, timeout = 15000 }
     'x-ai-movie-signature': sign(pathWithQuery, method, ts, nonce),
     ...CLIENT_HEADERS,
   };
+  if (anonSession.cookie) headers.Cookie = anonSession.cookie;
   let payload;
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -571,6 +643,8 @@ export async function getLines(episodeToken, { force = false, probe = false, foc
   if (!token || token.length > 400) throw new WatchError('集数标识无效', 400);
   const key = `lines:${token}`;
   async function fetchLines() {
+    // 源站匿名会话：带上会话 Cookie 后，非试看集的官方线路同样可以解析（未拿到会话也不影响后续直链兜底）
+    await ensureAnonSession().catch(() => '');
     const data = await upstreamJson(
       `/v1/playback/resolve/${encodeURIComponent(token)}?view=compact`,
       { timeout: 25000 },
@@ -670,11 +744,25 @@ async function resolveTicket(l, force, { noCache = false } = {}) {
   const cacheKey = `play:${l.ticket}`;
   const hit = force || noCache ? undefined : cacheGet(cacheKey);
   if (hit) return hit;
-  const r = await upstreamJson('/v1/playback/resolve-line?view=compact', {
-    method: 'POST',
-    body: { ticket: l.ticket },
-    timeout: 30000,
-  });
+  await ensureAnonSession().catch(() => '');
+  let r;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      r = await upstreamJson('/v1/playback/resolve-line?view=compact', {
+        method: 'POST',
+        body: { ticket: l.ticket },
+        timeout: 30000,
+      });
+      break;
+    } catch (e) {
+      // 会话过期 / 被源站注销：强制重建匿名会话后重试一次（仅第一次遇到 401 时）
+      if (e?.code === 'playback_user_session_required' && attempt === 0) {
+        const fresh = await ensureAnonSession({ force: true }).catch(() => '');
+        if (fresh) continue;
+      }
+      throw e;
+    }
+  }
   const line = r?.line || {};
   const url = typeof line.url === 'string' ? line.url : '';
   if (!url || url.startsWith('resolve://')) {

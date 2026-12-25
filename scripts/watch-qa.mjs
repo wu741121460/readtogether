@@ -584,6 +584,30 @@ await group('A09', '综艺选集（同号多集/长标题/分页）、线路完�
   check('A09', '源站 404 → 404 且文案说明「没有这部片或这一集」并给出换片/刷新建议', e404.status === 404 && /（404）/.test(e404.json?.error || '') && /(换一部片|刷新片库)/.test(e404.json?.error || ''), `status=${e404.status} error=${e404.json?.error}`);
 });
 
+await group('A12', '源站匿名会话：服务端自动创建并携带访客会话 Cookie，需会话的官方线路恢复可解析；会话失效自动重建', async () => {
+  mock.state.officialLoginRequired = true; // 模拟真实源站：官方线要求有效会话（匿名会话接口可用）
+  try {
+    const anonCalls = () => mock.state.calls.filter((c) => c.startsWith('anonymous:')).length;
+    // 1) 线路列表：带会话后官方线路可解析 → officialAuth=ok（不再是 login_required）
+    const rl = await call(linCookie, 'GET', '/api/watch/lines?token=tok-w-login-1&auth=1');
+    const rl2 = await call(linCookie, 'GET', '/api/watch/lines?token=tok-w-login-1');
+    check('A12', '官方线要求会话时：线路列表判定 officialAuth=ok 且不带 auth 也返回缓存判定', rl.status === 200 && rl.json?.officialAuth === 'ok' && rl2.json?.officialAuth === 'ok', `status=${rl.status} officialAuth=${rl.json?.officialAuth} cached=${rl2.json?.officialAuth}`);
+    // 2) 起播：直接落到官方推荐线（不再顺延到第三方直链）
+    const st1 = await call(linCookie, 'POST', '/api/watch/control', { action: 'start', workId: 'w-login', episode: 1, episodeToken: 'tok-w-login-1' });
+    const s1 = st1.json?.state;
+    check('A12', '官方线要求会话时：起播走官方推荐线（official-login:main / 官方线路 A / mp4）', st1.status === 200 && s1?.playing === true && s1?.lineKey === 'official-login:main' && s1?.lineKind === 'mp4' && s1?.lineLabel === '官方线路 A', `status=${st1.status} line=${s1?.lineKey}/${s1?.lineKind}/${s1?.lineLabel} err=${st1.json?.error || ''}`);
+    check('A12', '服务端向源站匿名会话接口创建会话（POST /v1/users/anonymous，anonymous_id 形如 web_<uuid>）', mock.state.anonSeq >= 1 && mock.state.anonSessions.size >= 1 && /^web_[0-9a-f-]{36}$/.test(String(mock.state.lastAnonId || '')), `anonSeq=${mock.state.anonSeq} sessions=${mock.state.anonSessions.size} lastAnonId=${mock.state.lastAnonId}`);
+    // 3) 会话失效（源站清空已签发会话）：解析遇 401 自动重建匿名会话并重试成功
+    const before = anonCalls();
+    mock.state.anonSessions.clear();
+    const st2 = await call(linCookie, 'POST', '/api/watch/control', { action: 'start', workId: 'w-offonly', episode: 1, episodeToken: 'tok-w-offonly-1' });
+    const s2 = st2.json?.state;
+    check('A12', '会话失效遇 401 自动重建会话并重试：官方线仍解析成功（official-only:main / mp4）', st2.status === 200 && s2?.playing === true && s2?.lineKey === 'official-only:main' && s2?.lineKind === 'mp4' && anonCalls() > before, `status=${st2.status} line=${s2?.lineKey}/${s2?.lineKind} 新建会话=${anonCalls() - before} err=${st2.json?.error || ''}`);
+  } finally {
+    mock.state.officialLoginRequired = false;
+  }
+});
+
 await group('A11', '线路测速与排序：/api/watch/lines?probe=1 标出 流畅/较慢/超时/不可用 并重排；官方受限时默认挑最快的健康直链', async () => {
   const t0 = nowMs();
   const r = await call(linCookie, 'GET', '/api/watch/lines?token=tok-w-probe-1&probe=1');
@@ -603,7 +627,9 @@ await group('A11', '线路测速与排序：/api/watch/lines?probe=1 标出 流�
   check('A11', '不带 probe 的线路请求也会附带已缓存的测速结果并保持排序', a3.map((l) => l.label).join('>') === '快线路>慢线路>超时线路>坏线路（404）' && a3[0]?.health?.status === 'fast' && a3[3]?.health?.status === 'dead', a3.map((l) => `${l.label}=${l.health?.status}`).join(' | '));
   check('A11', '官方线路可解析时线路列表标明 officialAuth=ok（前端不显示「需登录」角标）', r.json?.officialAuth === 'ok', `officialAuth=${r.json?.officialAuth}`);
 
-  // 官方线需登录（401）：默认起播应跳过坏线/慢线，直接选实测最快的健康直链（已有测速缓存）
+  // 官方线需登录（401）：模拟「匿名会话接口不可用且旧会话已失效」→ 拿不到可用会话，默认起播应跳过坏线/慢线，直接选实测最快的健康直链（已有测速缓存）
+  mock.state.anonSessions.clear();
+  mock.state.anonymousDown = true;
   mock.state.officialLoginRequired = true;
   const st1 = await call(linCookie, 'POST', '/api/watch/control', { action: 'start', workId: 'w-probe', episode: 1, episodeToken: 'tok-w-probe-1' });
   const s1 = st1.json?.state;
@@ -616,6 +642,7 @@ await group('A11', '线路测速与排序：/api/watch/lines?probe=1 标出 流�
   const s2 = st2.json?.state;
   check('A11', '官方线 401 且无测速缓存：先现场测速再选线，仍选中最快的健康直链（快线路，避开坏线/慢线）', st2.status === 200 && s2?.lineKey === 'altfast:m3u8' && s2?.lineLabel === '快线路' && /\/probe\/fast\/index\.m3u8/.test(String(s2?.url || '')) && ms2 >= 1500, `status=${st2.status} ${ms2}ms line=${s2?.lineKey}/${s2?.lineLabel} err=${st2.json?.error || ''}`);
   mock.state.officialLoginRequired = false;
+  mock.state.anonymousDown = false;
 
   // 用户明确指定的直链仍原样生效（不被测速排序覆盖）
   const st3 = await call(linCookie, 'POST', '/api/watch/control', { action: 'line', lineKey: 'altslow:m3u8', position: 0 });
@@ -1820,6 +1847,8 @@ if (!fs.existsSync(EDGE)) {
       // 先在浏览器里离开观看页，避免 A10 通过接口切换房间状态时，仍停留在观看页的陈默端去加载测试替身的假 m3u8 域名
       await clickSel(chenPage.session, '.backbtn').catch(() => {});
       await waitFor(chenPage.session, `location.hash === '#/' && !document.querySelector('.watch-view')`, { timeout: 6000, label: '陈默返回娱乐天地' }).catch(() => {});
+      mock.state.anonSessions.clear();
+      mock.state.anonymousDown = true;
       mock.state.officialLoginRequired = true;
       const rlCalls = () => mock.state.calls.filter((c) => c.startsWith('resolve-line:')).length;
       try {
@@ -1864,6 +1893,7 @@ if (!fs.existsSync(EDGE)) {
         check('A10', '记住官方线受限后，再次默认起播直接落到直链（不再空等官方 401）', st6.status === 200 && s6?.lineKey === 'altlogin:m3u8' && s6?.lineKind === 'm3u8' && rlCalls() === before6, `status=${st6.status} line=${s6?.lineKey} 新增官方尝试=${rlCalls() - before6}`);
       } finally {
         mock.state.officialLoginRequired = false;
+        mock.state.anonymousDown = false;
       }
     });
   } finally {

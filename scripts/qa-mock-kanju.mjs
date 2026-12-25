@@ -84,6 +84,12 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
     episodePageSize: 0,
     failSearchStatus: 0,
     officialLoginRequired: false,
+    // 匿名会话（复刻真实源站 POST /v1/users/anonymous → Set-Cookie ai_movie_session）：
+    // officialLoginRequired=true 时，只有带着本替身签发过的会话 Cookie 的 resolve-line 才会成功；
+    // anonymousDown=true 模拟源站匿名会话接口不可用（此时服务端应退回「直链优先」兜底）。
+    anonymousDown: false,
+    anonSessions: new Set(),
+    anonSeq: 0,
     calls: [],
   };
   let seq = 0;
@@ -209,12 +215,25 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
         return sendJson(res, 200, { line_options: lineOptions(decodeURIComponent(mResolve[1])) });
       }
 
+      if (req.method === 'POST' && p === '/v1/users/anonymous') {
+        const body = await readBody(req);
+        state.lastAnonId = String(body.anonymous_id || '');
+        state.calls.push(`anonymous:${state.lastAnonId.slice(0, 24)}`);
+        if (state.anonymousDown) return sendJson(res, 503, { error: 'anonymous_unavailable', message: '匿名会话暂时不可用' });
+        state.anonSeq += 1;
+        const sid = `mock-anon-${state.anonSeq}`;
+        state.anonSessions.add(sid);
+        res.setHeader('Set-Cookie', `ai_movie_session=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600; Secure`);
+        return sendJson(res, 201, { object: 'user.session', user: { object: 'site.user', id: `user_${sid}`, display_name: '匿名访客' } });
+      }
+
       if (req.method === 'POST' && p === '/v1/playback/resolve-line') {
         const body = await readBody(req);
         const ticket = String(body.ticket || '');
         state.calls.push(`resolve-line:${ticket}`);
-        if (state.officialLoginRequired) {
-          // 复刻真实源站：官方 ticket 需要登录源站账号，未登录一律 401 playback_user_session_required
+        const sessVal = (/(?:^|;\s*)ai_movie_session=([^;]+)/.exec(String(req.headers.cookie || '')) || [])[1] || '';
+        if (state.officialLoginRequired && !state.anonSessions.has(sessVal)) {
+          // 复刻真实源站：官方 ticket 需要有效会话（匿名访客会话即可），没有会话一律 401 playback_user_session_required
           return sendJson(res, 401, {
             statusCode: 401,
             code: 'playback_user_session_required',
