@@ -33,6 +33,17 @@ export class WatchError extends Error {
   }
 }
 
+/* ------------------------------ 运行时策略（管理后台功能开关） ------------------------------ */
+// officialEnabled=false 时线路列表剔除官方线路（后台「启用官方线路」开关）；修改后由后台清空缓存即时生效
+let runtimePolicy = { officialEnabled: true };
+export function setKanjuPolicy(patch = {}) {
+  runtimePolicy = { ...runtimePolicy, ...patch };
+  return { ...runtimePolicy };
+}
+export function getKanjuPolicy() {
+  return { ...runtimePolicy };
+}
+
 /* ------------------------------ 签名请求 ------------------------------ */
 
 function sign(pathWithQuery, method, ts, nonce) {
@@ -46,7 +57,7 @@ function sign(pathWithQuery, method, ts, nonce) {
 // 实测其网页端对每个访客都会自动创建匿名会话：POST /v1/users/anonymous {anonymous_id} → Set-Cookie ai_movie_session，
 // 带上这个 Cookie 后官方线路即可正常解析。这里在服务端按需维护一份匿名会话（不依赖任何个人账号）：
 // 快过期时提前重建；解析官方线路收到 401 时强制重建一次再试；源站若关闭匿名会话，自动退回「直链优先」的原有兜底。
-let anonSession = { cookie: '', exp: 0 };
+let anonSession = { cookie: '', exp: 0, at: 0 };
 let anonSessionInflight = null;
 
 function parseSessionSetCookie(list) {
@@ -92,7 +103,7 @@ function mintAnonSession() {
       await res.text().catch(() => '');
       const { cookie, exp } = parseSessionSetCookie(setCookies);
       if (res.ok && cookie) {
-        anonSession = { cookie, exp };
+        anonSession = { cookie, exp, at: Date.now() };
         officialLoginBlockedUntil = 0; // 拿到可用会话后解除旧的「官方线受限」冷却
         return cookie;
       }
@@ -108,7 +119,7 @@ function mintAnonSession() {
 
 async function ensureAnonSession({ force = false } = {}) {
   if (!force && anonSession.cookie && Date.now() < anonSession.exp - 60_000) return anonSession.cookie;
-  if (force) anonSession = { cookie: '', exp: 0 };
+  if (force) anonSession = { cookie: '', exp: 0, at: 0 };
   return mintAnonSession();
 }
 
@@ -688,7 +699,9 @@ export async function getLines(episodeToken, { force = false, probe = false, foc
     : Promise.resolve(null);
   const [entry, authState] = await Promise.all([probeJob, authJob]);
   const officialAuth = authState || getOfficialAuth(token) || 'unknown';
-  return { token, lines: attachHealth(raw.lines, entry), probedAt: entry?.at || 0, officialAuth };
+  const attached = attachHealth(raw.lines, entry);
+  const visible = runtimePolicy.officialEnabled ? attached : attached.filter((l) => !l.official);
+  return { token, lines: visible, probedAt: entry?.at || 0, officialAuth };
 }
 
 // 官方线路可能因源站策略（例如要求登录源站账号后播放，resolve-line 返回 401 playback_user_session_required）
@@ -917,4 +930,86 @@ export async function fetchImage(raw) {
   }
   imgCache.set(raw, entry);
   return entry;
+}
+
+
+/* ------------------------------ 管理后台辅助（只读快照 / 运维操作） ------------------------------ */
+
+export function getAnonSessionStatus() {
+  const exp = Number(anonSession.exp || 0);
+  const valid = Boolean(anonSession.cookie) && Date.now() < exp - 60_000;
+  return {
+    hasSession: Boolean(anonSession.cookie),
+    valid,
+    expiresAt: exp,
+    renewedAt: Number(anonSession.at || 0),
+    remainingMs: Math.max(0, exp - Date.now()),
+  };
+}
+
+export async function renewAnonSession({ force = false } = {}) {
+  const before = getAnonSessionStatus();
+  const cookie = await ensureAnonSession({ force }).catch(() => '');
+  return { ok: Boolean(cookie), before, after: getAnonSessionStatus() };
+}
+
+export function getOfficialAuthSnapshot() {
+  const t = Date.now();
+  const out = [];
+  for (const [token, v] of officialAuthStore) {
+    if (t - Number(v.at || 0) > OFFICIAL_AUTH_TTL) continue;
+    out.push({ token, state: v.state, at: Number(v.at || 0) });
+  }
+  return out;
+}
+
+export function getHealthSnapshot() {
+  const entries = [];
+  for (const [token, e] of healthStore) {
+    const lines = [];
+    for (const [key, h] of e.map || []) {
+      lines.push({
+        key,
+        status: h.status,
+        kbps: Number(h.kbps || 0),
+        pingMs: h.pingMs ?? null,
+        detail: h.detail || '',
+        checkedAt: Number(h.checkedAt || 0),
+      });
+    }
+    entries.push({ token, at: Number(e.at || 0), lines });
+  }
+  entries.sort((a, b) => b.at - a.at);
+  return entries;
+}
+
+export function getHealthSummary() {
+  const counts = { fast: 0, ok: 0, slow: 0, unknown: 0, dead: 0, total: 0 };
+  let latestAt = 0;
+  for (const [, e] of healthStore) {
+    if (Number(e.at || 0) > latestAt) latestAt = Number(e.at);
+    for (const h of (e.map || new Map()).values()) {
+      if (counts[h.status] === undefined) counts[h.status] = 0;
+      counts[h.status] += 1;
+      counts.total += 1;
+    }
+  }
+  return { ...counts, latestAt };
+}
+
+export function clearKanjuCaches() {
+  const before = {
+    cache: store.size,
+    inflight: inflight.size,
+    health: healthStore.size,
+    healthInflight: healthInflight.size,
+    officialAuth: officialAuthStore.size,
+  };
+  store.clear();
+  inflight.clear();
+  healthStore.clear();
+  healthInflight.clear();
+  officialAuthStore.clear();
+  officialLoginBlockedUntil = 0;
+  return before;
 }

@@ -23,6 +23,8 @@ export default function App() {
   const [hasRoom, setHasRoom] = useState<boolean | null>(null);
   const [bookId, setBookId] = useState<string | null>(parseHash());
   const [watchOpen, setWatchOpen] = useState<boolean>(parseWatchHash());
+  // 后台功能开关（/api/me 返回 features）；关闭时隐藏一起看入口并忽略 #/watch
+  const [watchEnabled, setWatchEnabled] = useState(true);
 
   useEffect(() => {
     const onHash = () => {
@@ -44,10 +46,11 @@ export default function App() {
 
   useEffect(() => {
     let alive = true;
-    api<{ user: User }>('/api/me')
+    api<{ user: User; features?: { watch?: boolean } }>('/api/me')
       .then((res) => {
         if (!alive) return;
         setMe(res.user);
+        setWatchEnabled(res.features?.watch !== false);
         return checkRoom();
       })
       .catch((err: any) => {
@@ -66,7 +69,17 @@ export default function App() {
     setMe(user);
     setHasRoom(null);
     checkRoom();
+    // 登录响应只带 user，补拉一次 features（失败保持默认开放，不影响登录）
+    api<{ user: User; features?: { watch?: boolean } }>('/api/me')
+      .then((res) => setWatchEnabled(res.features?.watch !== false))
+      .catch(() => {});
   };
+
+  useEffect(() => {
+    if (watchOpen && !watchEnabled && window.location.hash) {
+      window.location.hash = '#/';
+    }
+  }, [watchOpen, watchEnabled]);
 
   const onLogout = async () => {
     try { await api('/api/auth/logout', { body: {} }); } catch {}
@@ -124,12 +137,13 @@ export default function App() {
           onUserChange={setMe}
           onOpenBook={openBook}
           onOpenWatch={openWatch}
+          watchEnabled={watchEnabled}
           onLogout={onLogout}
           onNoRoom={() => setHasRoom(false)}
           onRefreshRoom={checkRoom}
         />
       )}
-      {hasRoom && !bookId && watchOpen && <WatchPage user={me} onBack={closeWatch} />}
+      {hasRoom && !bookId && watchOpen && watchEnabled && <WatchPage user={me} onBack={closeWatch} />}
     </div>
   );
 }

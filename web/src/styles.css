@@ -1024,6 +1024,8 @@ img { -webkit-user-drag: none; }
   transform: translateY(-1px);
 }
 .fun-card-link:active { transform: translateY(0) scale(0.995); }
+.fun-card-off { opacity: 0.72; filter: saturate(0.6); cursor: default; }
+.fun-card-off .fun-ico.watch { opacity: 0.7; }
 .open-pill {
   font-size: 10px;
   font-weight: 600;

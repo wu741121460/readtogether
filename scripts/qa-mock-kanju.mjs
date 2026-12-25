@@ -84,6 +84,7 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
     episodePageSize: 0,
     failSearchStatus: 0,
     officialLoginRequired: false,
+    failResolve: false,
     // 匿名会话（复刻真实源站 POST /v1/users/anonymous → Set-Cookie ai_movie_session）：
     // officialLoginRequired=true 时，只有带着本替身签发过的会话 Cookie 的 resolve-line 才会成功；
     // anonymousDown=true 模拟源站匿名会话接口不可用（此时服务端应退回「直链优先」兜底）。
@@ -212,6 +213,7 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
       const mResolve = /^\/v1\/playback\/resolve\/([^/]+)$/.exec(p);
       if (req.method === 'GET' && mResolve) {
         if (state.resolveDelayMs) await sleep(state.resolveDelayMs);
+        if (state.failResolve) return sendJson(res, 502, { error: 'upstream_unavailable', message: '片源解析暂不可用' });
         return sendJson(res, 200, { line_options: lineOptions(decodeURIComponent(mResolve[1])) });
       }
 

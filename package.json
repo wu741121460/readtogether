@@ -7,7 +7,10 @@
   "scripts": {
     "dev:server": "node server/index.js",
     "dev:web": "vite --config web/vite.config.ts",
-    "build": "vite build --config web/vite.config.ts",
+    "dev:admin": "vite --config web-admin/vite.config.ts",
+    "build": "npm run build:web && npm run build:admin",
+    "build:web": "vite build --config web/vite.config.ts",
+    "build:admin": "vite build --config web-admin/vite.config.ts",
     "start": "node server/index.js",
     "seed": "node scripts/seed.mjs"
   },

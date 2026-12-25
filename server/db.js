@@ -143,6 +143,12 @@ CREATE INDEX IF NOT EXISTS idx_watch_messages_room ON watch_messages(room_id, cr
     const base = makeRunner(pool);
     return {
       ...base,
+      async exec(sql) {
+        await pool.query(sql);
+      },
+      async ensureColumn(table, column, ddl) {
+        await pool.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${ddl}`);
+      },
       async tx(fn) {
         const client = await pool.connect();
         try {
@@ -287,6 +293,13 @@ CREATE INDEX IF NOT EXISTS idx_watch_messages_room ON watch_messages(room_id, cr
     async run(sql, ...params) {
       const r = db.prepare(sql).run(...params);
       return { changes: Number(r.changes ?? 0) };
+    },
+    async exec(sql) {
+      db.exec(sql);
+    },
+    async ensureColumn(table, column, ddl) {
+      const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+      if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
     },
     async tx(fn) {
       db.exec('BEGIN');

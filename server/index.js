@@ -26,6 +26,8 @@ import {
 import { parseEpub } from './epubMeta.js';
 import { buildEpubFromText } from './txt2epub.js';
 import { registerWatch } from './watch.js';
+import { registerAdmin } from './admin/index.js';
+import { runtime } from './runtime.js';
 
 const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
 await app.register(fastifyCookie);
@@ -33,6 +35,21 @@ await app.register(fastifyMultipart, { limits: { fileSize: 80 * 1024 * 1024, fil
 
 const now = () => Date.now();
 const newId = () => crypto.randomBytes(9).toString('base64url');
+
+/** 前台会话记录来源 IP / UA（后台会话列表展示用） */
+function reqMeta(req) {
+  const h = req.headers['x-forwarded-for'];
+  const ip = String((Array.isArray(h) ? h[0] : h || req.ip || '').split(',')[0].trim()).replace(/^::ffff:/, '');
+  return { ip, ua: String(req.headers['user-agent'] || '') };
+}
+
+// 「一起看视频」总开关（管理后台可实时关闭）：关闭后前台接口直接返回 403 WATCH_DISABLED
+app.addHook('onRequest', async (req, reply) => {
+  const u = String(req.url || '');
+  if ((u === '/api/watch' || u.startsWith('/api/watch/')) && !runtime.watchEnabled) {
+    return reply.code(403).send({ error: '一起看视频暂时关闭，请稍后再试', code: 'WATCH_DISABLED' });
+  }
+});
 
 async function makeInviteCode() {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -46,20 +63,31 @@ async function makeInviteCode() {
 }
 
 async function getMembership(userId) {
+  // 已解散（后台处置）的书房对前台不可见；成员关系原样保留，恢复后可继续使用
   return q.get(
     `SELECT r.* FROM rooms r JOIN room_members m ON m.room_id = r.id
-     WHERE m.user_id = ? ORDER BY m.joined_at DESC LIMIT 1`,
+     WHERE m.user_id = ? AND r.status = 'active' ORDER BY m.joined_at DESC LIMIT 1`,
     userId,
   );
 }
 
 async function isRoomMember(roomId, userId) {
-  return Boolean(await q.get('SELECT 1 AS x FROM room_members WHERE room_id = ? AND user_id = ?', roomId, userId));
+  return Boolean(
+    await q.get(
+      `SELECT 1 AS x FROM room_members m JOIN rooms r ON r.id = m.room_id
+       WHERE m.room_id = ? AND m.user_id = ? AND r.status = 'active'`,
+      roomId,
+      userId,
+    ),
+  );
 }
 
 async function getBookForUser(bookId, userId) {
+  // 下架 / 移入回收站的书籍、已解散书房下的书籍，前台一律按「不存在或无权访问」处理
   const book = await q.get('SELECT * FROM books WHERE id = ?', bookId);
-  if (!book) return null;
+  if (!book || (book.status || 'active') !== 'active') return null;
+  const room = await q.get("SELECT id FROM rooms WHERE id = ? AND status = 'active'", book.room_id);
+  if (!room) return null;
   if (!(await isRoomMember(book.room_id, userId))) return null;
   return book;
 }
@@ -150,7 +178,8 @@ app.post('/api/auth/register', async (req, reply) => {
   );
   // 默认「保持登录」；显式传 remember:false 才只维持本次浏览器会话
   const keep = remember !== false;
-  const { token } = await createSession(id, { remember: keep });
+  const { ip, ua } = reqMeta(req);
+  const { token } = await createSession(id, { remember: keep, ip, ua });
   reply.setCookie(COOKIE_NAME, token, cookieOptions(keep));
   pruneExpiredSessions();
   return { user: { id, username: uname, displayName: dn, avatarColor: toneFor(uname) } };
@@ -162,9 +191,14 @@ app.post('/api/auth/login', async (req, reply) => {
   if (!row || !verifyPassword(String(password), row.password_hash)) {
     return reply.code(401).send({ error: '用户名或密码错误' });
   }
+  if (row.status && row.status !== 'active') {
+    return reply.code(403).send({ error: '账号已被禁用，如有疑问请联系管理员', code: 'ACCOUNT_DISABLED' });
+  }
   // 默认「保持登录」（30 天持久 cookie）；显式传 remember:false 时只用浏览器会话 cookie（关浏览器即登出）
   const keep = remember !== false;
-  const { token } = await createSession(row.id, { remember: keep });
+  const { ip, ua } = reqMeta(req);
+  await q.run('UPDATE users SET last_login_at = ? WHERE id = ?', now(), row.id);
+  const { token } = await createSession(row.id, { remember: keep, ip, ua });
   reply.setCookie(COOKIE_NAME, token, cookieOptions(keep));
   pruneExpiredSessions();
   return { user: publicUser(row), remember: keep };
@@ -184,7 +218,7 @@ app.post('/api/auth/logout', async (req, reply) => {
 app.get('/api/me', async (req, reply) => {
   const user = await requireUser(req, reply);
   if (!user) return;
-  return { user };
+  return { user, features: { watch: runtime.watchEnabled } };
 });
 
 app.patch('/api/me', async (req, reply) => {
@@ -237,7 +271,8 @@ if (DEMO_MODE) {
   app.get('/api/demo-login', async (req, reply) => {
     const row = await q.get('SELECT * FROM users WHERE username = ?', String(req.query.as || ''));
     if (!row) return reply.code(404).send({ error: 'demo user not found' });
-    const { token } = await createSession(row.id, { remember: true });
+    const { ip, ua } = reqMeta(req);
+    const { token } = await createSession(row.id, { remember: true, ip, ua });
     reply.setCookie(COOKIE_NAME, token, cookieOptions(true));
     return reply.redirect(String(req.query.next || '/'));
   });
@@ -255,7 +290,7 @@ app.get('/api/rooms/current', async (req, reply) => {
      WHERE m.room_id = ? ORDER BY m.joined_at ASC`,
     room.id,
   );
-  const books = await q.all('SELECT * FROM books WHERE room_id = ? ORDER BY created_at DESC', room.id);
+  const books = await q.all("SELECT * FROM books WHERE room_id = ? AND status = 'active' ORDER BY created_at DESC", room.id);
   return {
     room: {
       id: room.id,
@@ -274,7 +309,7 @@ app.get('/api/rooms/preview', async (req, reply) => {
   if (!user) return;
   const code = String(req.query?.code || '').trim().toUpperCase();
   if (code.length !== 6) return reply.code(400).send({ error: '请输入 6 位邀请码' });
-  const room = await q.get('SELECT * FROM rooms WHERE invite_code = ?', code);
+  const room = await q.get("SELECT * FROM rooms WHERE invite_code = ? AND status = 'active'", code);
   if (!room) return reply.code(404).send({ error: '邀请码无效，请核对后重试' });
   const count = await q.get('SELECT COUNT(*) AS c FROM room_members WHERE room_id = ?', room.id);
   const current = await getMembership(user.id);
@@ -362,7 +397,7 @@ app.post('/api/rooms/join', async (req, reply) => {
   const user = await requireUser(req, reply);
   if (!user) return;
   const code = String(req.body?.code || '').trim().toUpperCase();
-  const room = await q.get('SELECT * FROM rooms WHERE invite_code = ?', code);
+  const room = await q.get("SELECT * FROM rooms WHERE invite_code = ? AND status = 'active'", code);
   if (!room) return reply.code(404).send({ error: '邀请码无效' });
   if (await isRoomMember(room.id, user.id)) return { roomId: room.id };
   if (await getMembership(user.id)) return reply.code(409).send({ error: '请先退出当前书房再加入新书房' });
@@ -776,6 +811,13 @@ app.get('/api/books/:id/export', async (req, reply) => {
     .header('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(row.title)}-笔记.md`);
   return reply.send(lines.join('\n'));
 });
+
+/* --------------------------- 管理后台（/api/admin + /admin） --------------------------- */
+
+const adminBootstrap = await registerAdmin({ app, getIo: () => io, webDist: WEB_DIST });
+if (adminBootstrap?.boot?.generated) {
+  console.log('[admin] 请查看启动日志或 data/admin-bootstrap.txt 获取初始密码，并在首次登录后绑定 TOTP。');
+}
 
 /* --------------------------- 静态前端与 SPA 回退 --------------------------- */
 

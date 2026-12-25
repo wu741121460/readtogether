@@ -14,6 +14,7 @@
  * - 播放地址是源站带时效签名的 CDN 地址，过期前由 ensureFresh() 重新解析。
  */
 import { q } from './db.js';
+import { runtime } from './runtime.js';
 import {
   WatchError,
   getCatalog,
@@ -200,11 +201,13 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
     if (!user) return;
     if (!(await getMembership(user.id))) return reply.code(400).send({ error: '请先创建或加入书房' });
     try {
-      const probe = req.query?.probe === '1' || req.query?.probe === 'true';
+      // 后台开关关闭自动测速时忽略 probe=1（手动强制 refresh 仍可重取线路）；关闭官方线路时不探测/不返回官方线
+      const probeWant = req.query?.probe === '1' || req.query?.probe === 'true';
+      const probe = probeWant && runtime.autoProbe;
       const force = req.query?.refresh === '1' || req.query?.refresh === 'true';
       const focus = String(req.query?.focus || '');
       // probe（线路面板测速 / 慢线换线建议）顺带确认本集官方线路是否要求登录片源站；auth=1 可单独触发
-      const auth = probe || req.query?.auth === '1' || req.query?.auth === 'true';
+      const auth = runtime.officialEnabled && (probe || req.query?.auth === '1' || req.query?.auth === 'true');
       const out = await getLines(String(req.query?.token || ''), { force, probe, focus, auth });
       if (process.env.WATCH_DEBUG && probe) {
         const cnt = {};
@@ -476,6 +479,7 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
 
     socket.on('watch:hello', async (payload, ack) => {
       try {
+        if (!runtime.watchEnabled) return ack?.({ ok: false, error: '一起看视频暂时关闭，请稍后再试' });
         const room = await getMembership(user.id);
         if (!room) return ack?.({ ok: false, error: '未加入书房' });
         socket.join(`room:${room.id}`);
@@ -495,6 +499,7 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
 
     socket.on('watch:chat', async (payload, ack) => {
       try {
+        if (!runtime.watchEnabled) return ack?.({ ok: false, error: '一起看视频暂时关闭，请稍后再试' });
         const room = await getMembership(user.id);
         if (!room) return ack?.({ ok: false, error: '未加入书房' });
         const text = String(payload?.text || '').replace(/\s+/g, ' ').trim().slice(0, 200);

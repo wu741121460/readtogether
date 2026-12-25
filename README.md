@@ -15,6 +15,7 @@ readtogether/
 │  ├─ db.js                Postgres（DATABASE_URL）或 node:sqlite 表结构与异步查询封装
 │  ├─ storage.js           U3/S3 对象存储或本地磁盘双模（书籍与封面）
 │  ├─ auth.js              scrypt 密码、Cookie 会话
+│  ├─ admin/               管理后台：独立数据表与 Cookie、TOTP、RBAC、二次验证、审计、/api/admin/* 与 /admin 静态托管
 │  ├─ epubMeta.js          EPUB 元数据/封面解析
 │  └─ txt2epub.js          TXT → EPUB（识别"第X章/节/回/则…"自动分章）
 ├─ web/                    前端（React 18 + TypeScript + Vite + epub.js + pdf.js）
@@ -22,16 +23,22 @@ readtogether/
 │     ├─ pages/            登录、建房/加入、Home（底部三栏）、书架、娱乐天地、一起看视频（Watch.tsx）、我的（资料/密码/书房管理）
 │     ├─ reader/           阅读器（EPUB / PDF）、划线工具条、笔记/目录/设置面板
 │     └─ styles.css        设计系统（纸白/米黄/护眼/夜间四主题）
+├─ web-admin/              管理后台前端（独立 SPA，React 18 + TS + Vite，产物 dist-admin/，挂载 /admin/）
+│  └─ src/                 登录（密码 + TOTP + 首次绑定 + 恢复码）、工作台、用户/书房/内容/一起看运维/管理员/审计页面
 ├─ scripts/
 │  ├─ sampleBooks.mjs      生成公版古诗文样书（EPUB/TXT/PDF）
 │  ├─ seed.mjs             通过真实 API 写入演示账号、书房、样书
 │  ├─ e2e.mjs              无头 Edge 端到端验证 + 手机视口截图
 │  ├─ e2e-watch.mjs        一起看视频双账号端到端验证（真实源站冒烟：同步播放 / 换线 / 切集 / 聊天弹幕 / 搜索 / 窄屏）
 │  ├─ watch-qa.mjs         一起看视频自动化 QA 回归（本地源站替身 + 接口/状态机 + 双端无头浏览器）
-│  ├─ qa-mock-kanju.mjs    QA 用本地源站替身（/v1/* 协议与可 Range 的 /media/* 视频，支持慢解析 / 失效线路注入）
+│  ├─ admin-qa.mjs         管理后台 P0 自动化验证（隔离 SQLite + 本地源站替身，覆盖认证/安全/RBAC/业务联动/审计，527 项断言）
+│  ├─ qa-mock-kanju.mjs    QA 用本地源站替身（/v1/* 协议与可 Range 的 /media/* 视频，支持慢解析 / 失效线路 / 解析故障注入）
 │  └─ fixtures/qa-sample.mp4  QA 样例视频（52s，可 Range 播放）
 ├─ docs/
-│  └─ watch-qa-report.md   一起看视频测试报告（用例、缺陷清单、修复前后指标）
+│  ├─ watch-qa-report.md   一起看视频测试报告（用例、缺陷清单、修复前后指标）
+│  ├─ super-admin-plan.md  管理后台方案（P0 范围、接口与安全设计、后续阶段）
+│  ├─ admin-ui-mockup.html 管理后台视觉稿（静态 HTML）与 admin-ui-preview/ 预览图
+│  └─ admin-ui-preview/    视觉稿截图
 └─ screenshots/            e2e 输出效果图与 e2e-results.json / watch-e2e-results.json / watch-qa-results.json / qa/
 ```
 
@@ -42,9 +49,9 @@ readtogether/
 ```bash
 cd readtogether
 npm install
-npm run build                 # 构建前端到 dist/
+npm run build                 # 同时构建主站 dist/ 与管理后台 dist-admin/
 npm run seed                  # 先启动服务后执行，写入演示数据（lin / su）
-npm start                     # http://localhost:8787
+npm start                     # 主站 http://localhost:8787 · 管理后台 http://localhost:8787/admin/
 ```
 
 演示账号：`lin` / `readtogether123`（林溪）、`su` / `readtogether123`（苏木），同一书房「晚间书房」。另有 `chen` / `readtogether123`（陈默，无书房），用于演示“输入邀请码加入”和“换书房”。
@@ -97,6 +104,26 @@ node scripts/watch-qa.mjs      # 需先 npm run build；约 2.5 分钟
 - **B 组（双端浏览器，112 项）**：待机与起播、暂停/继续、拖动、换线、下一集、宽容带（≤0.5s）零干预不告警、0.55s 偏差 ≤8% 柔和变速追赶、3s 级偏差硬对齐与提示、断线重连补状态/补聊天、乱序响应防护、客户端时钟快 45s、失效片源自动重试、键盘与 ARIA、移动端 390/360px 无溢出、聊天 XSS、播完与重播、综艺选集 UI（宽按钮完整标题、仅 1 集点亮、9 条线路全部列出）、劣质线路卡顿看护（约 6s 换线面板且隐藏偏差胶囊、约 18s 自动换回官方线、手动「换一条线路」265ms 恢复）、全屏紧凑弹幕输入框（半透明、回车发送、两端收到、退出全屏移除）、全屏 3.5s 自动收起（点一下恢复、输入中/暂停不收起）、手机横屏全屏布局（844×390：底栏压薄、弹幕框 240×34px 贴进度条上方、自动隐藏）、iPhone 页面内全屏兜底（移除 Fullscreen API / Promise reject 时自动降级：fixed 铺满视口、锁滚动、保留控制栏与弹幕框、3.5s 自动隐藏、按钮退出恢复）、手动「旋转屏幕」按钮（竖屏点全屏保持竖屏不自动旋转；点旋转按钮：支持系统方向锁定的浏览器走真实横屏锁定，iPhone 等降级为虚拟横屏视口 844×390 按横屏布局完整重排（`.fs-land`，与真实横屏控制栏 96px / 弹幕框 240×34px 逐像素一致）、视频 `contain` 完整显示不裁切、提示同转、可拖视觉竖向进度条，再点转回竖屏；旋转态退出全屏/设备真横屏自动复位；非全屏直接点一步进入旋转全屏；横屏视口隐藏按钮）、登录页「保持登录」UI（默认勾选 + 30 天说明、密码管理器 name/autocomplete 属性、390px 无溢出；取消勾选→登录得到会话 cookie、刷新仍在线、退出后用户名回填+密码框自动聚焦+沿用勾选状态；勾选→约 30 天持久 cookie 且记住勾选；携带失效 cookie 打开自动回登录页并提示「登录状态已过期，请重新登录」）、返回书房与全程无异常/无非预期网络失败。
 
 结果写入 `screenshots/watch-qa-results.json`（含实测指标），截图在 `screenshots/qa/`。完整用例、缺陷清单与修复前后对比见 [`docs/watch-qa-report.md`](docs/watch-qa-report.md)。可选环境变量：`EDGE_PATH`、`QA_DEBUG_PORT`、`QA_MEDIA_DIR`、`QA_MEDIA_FILE`。
+
+### 管理后台（P0）· 自动化验证
+
+```bash
+node scripts/admin-qa.mjs      # 需先 npm run build；约 15 秒，产出 screenshots/admin-qa-results.json
+```
+
+脚本自包含：启动本地源站替身（可注入解析故障）+ 隔离 SQLite 临时库与独立端口服务进程，不触碰 `data/`。共 **A–K 11 组 / 527 项断言**：后台 SPA 与未登录拦截、初始超管引导；TOTP 登录 / 首次绑定 / 恢复码 / 并发会话上限；CSRF（`x-admin-request` + 同源 Origin）与二次验证（step-up 15 分钟、按会话隔离）；管理员账号管理与「最后超管」保护；RBAC 五角色权限矩阵与越权审计；用户禁用/恢复/踢出/重置密码/备注与前台联动（含旧会话 403 `ACCOUNT_DISABLED`、禁用后实时断开 Socket）；书房改名/重置邀请码/解散/恢复与前台联动；书籍下架/恢复/回收站/永久删除与前台联动；一起看运维（匿名会话续期/重建、单集测速与限流、缓存清理、三个功能开关与前台 `features.watch` 联动）；审计查询/只追加保护/CSV 导出（含 BOM 与敏感信息脱敏）；登录失败锁定（15 分钟）与 IP 限流（10 分钟 20 次 → 429）。
+
+### 管理后台（P0）· 入口、安全与范围
+
+- **入口**：`/admin/`（独立构建产物 `dist-admin/`，不并入主站静态目录；响应 `X-Robots-Tag: noindex, nofollow` 与严格 CSP）。`/api/admin/*` 全部 `Cache-Control: no-store`。
+- **初始超级管理员**：首次启动若 `admin_users` 无超管，按 `ADMIN_BOOTSTRAP_USER`（默认 `admin`）创建；设置 `ADMIN_BOOTSTRAP_PASSWORD`（≥12 位）则使用该密码，否则随机生成并打印到日志 + 写入 `DATA_DIR/admin-bootstrap.txt`（请保存后删除）。首次登录强制绑定 TOTP 动态口令并一次性展示 8 个恢复码。
+- **隔离与认证**：独立 `admin_users / admin_sessions / admin_audit_logs / admin_login_logs / app_settings` 表；独立 Cookie `rt_admin`（HttpOnly、SameSite=Strict、Path=/api/admin，`COOKIE_SECURE=1` 时 Secure）；会话 token 仅存 SHA-256 摘要；8 小时绝对有效期 / 60 分钟空闲超时 / 最多 3 个并发会话（超出踢最旧）；密码 scrypt 哈希；TOTP 使用 `node:crypto` 内置实现（无新增依赖）。
+- **防护**：写请求必须带 `x-admin-request: 1` 且 Origin 同源（否则 403 `CSRF`，且不会注销会话）；密码连续失败 5 次锁定账号 15 分钟（423 `LOCKED`）；同一 IP 10 分钟内 20 次失败后统一 429 `RATE_LIMITED`；高危操作（开关切换、永久删除、解散书房、重置密码、管理员管理等）额外要求二次验证（403 `STEP_UP_REQUIRED`），二次验证有效期 15 分钟、按会话隔离。
+- **RBAC 五角色**：`super_admin`（强制 MFA，全部权限，最后一名超管不可降级/停用）、`ops_admin`、`moderator`、`support`、`auditor`（只读 + 导出）；越权返回 403 `FORBIDDEN` 并写入 `access.denied` 审计。
+- **审计**：仅追加（`DELETE/PATCH /api/admin/audit-logs/:id` → 405 `IMMUTABLE_LOG`），记录操作人快照、前后值、原因、脱敏 IP 与设备；密码 / TOTP 密钥 / 恢复码 / 临时密码不落日志（敏感字段标记 `[已脱敏]`）；支持按模块/结果/风险/关键词筛选与 CSV 导出（需二次验证）。
+- **业务范围（软删除可恢复）**：用户（禁用/恢复、强制下线、单会话踢出、重置密码一次性 12 位临时密码、备注与标签）；书房（改名、重置邀请码、解散/恢复，确认书房名 + 合规原因）；书籍（下架/恢复/回收站/永久删除，永久删除需确认书名且清理存储文件）；一起看（匿名会话查看/续期/重建、单集手动测速（12 次/分钟限流）、清理片源缓存、`watch.enabled / watch.official / watch.auto_probe` 三开关即时生效并同步清理相关缓存）。
+- **前台联动**：`/api/me` 返回 `features.watch`，关闭时 `/api/watch/*` 统一 403 `WATCH_DISABLED`，娱乐天地入口变为「维护中」占位卡；用户禁用后旧会话访问返回 403 `ACCOUNT_DISABLED`、禁用期间已建立的实时连接被断开，重新登录返回 403；已被恢复前保留的旧会话在恢复时统一清理，不会复活；书房解散后成员 `/api/rooms/current` 不再返回书房，书籍与文件接口 404，邀请码预览/加入失效；书籍下架/移入回收站后前台不可读。
+- **P0 未包含（后续阶段）**：通知公告、数据导出/批量操作、审计归档与告警推送、管理员操作回滚、管理后台多语言/主题切换、细粒度字段级权限、TOTP 密钥在线轮换（目前仅重置 MFA 后重新绑定）。
 
 ## 关键设计
 
@@ -184,6 +211,7 @@ users(含 avatar_color) / sessions(含 remember 列：1=保持登录 / 0=仅本�
 - 数据：托管 Postgres（`DATABASE_URL`）+ U3 对象存储桶（`S3_ENDPOINT` / `S3_REGION` / `S3_BUCKET` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`）；书籍与封面存 U3，下载由后端代理并支持 Range（PDF 分段加载）。`COOKIE_SECURE=1`（HTTPS Cookie）。不开启 `DEMO_MODE`，演示快速登录在线上关闭。
 - 双模：`server/db.js` 设置 `DATABASE_URL` 时走 Postgres，否则回退 `node:sqlite`；`server/storage.js` 设置 `S3_BUCKET` 时走 S3/U3，否则回退本地 `data/uploads`。本地开发与端到端测试无需任何云端配置；`DATABASE_URL` 中的 `sslmode` 由 `db.js` 归一为显式 TLS 配置（托管库为自签证书）。
 - 注意：`server/index.js` 监听 0.0.0.0 且依赖 `process.env.PORT`；密钥仅存本地 `.deploy/altare.env`（不入库、不提交）。
+- 管理后台：`npm run build` 会同时产出 `dist-admin/`（已被 `.gitignore` 忽略，由平台构建生成）；线上需设置 `ADMIN_BOOTSTRAP_USER` / `ADMIN_BOOTSTRAP_PASSWORD`（≥12 位）并在首次启动后立即保存日志或 `data/admin-bootstrap.txt` 中的初始密码；生产 HTTPS 环境设置 `COOKIE_SECURE=1`；`/admin/` 初始访问需自行控制传播范围（已带 `noindex` 与指纹资源缓存）。
 
 ## 后续版本（预留扩展口）
 

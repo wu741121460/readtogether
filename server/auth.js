@@ -52,11 +52,22 @@ export function sessionTtl(remember) {
  * remember=true（默认，「保持登录」勾选）：服务端 30 天有效 + 持久化 cookie；
  * remember=false：cookie 为浏览器会话级（关闭浏览器即失效），服务端最多保留 12 小时。
  */
-export async function createSession(userId, { remember = true } = {}) {
+export async function createSession(userId, { remember = true, ip = '', ua = '' } = {}) {
   const token = crypto.randomBytes(32).toString('hex');
   const rem = remember ? 1 : 0;
-  const expiresAt = Date.now() + sessionTtl(Boolean(rem));
-  await q.run('INSERT INTO sessions (token, user_id, expires_at, remember) VALUES (?, ?, ?, ?)', token, userId, expiresAt, rem);
+  const nowMs = Date.now();
+  const expiresAt = nowMs + sessionTtl(Boolean(rem));
+  await q.run(
+    'INSERT INTO sessions (token, user_id, expires_at, remember, created_at, last_seen_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    token,
+    userId,
+    expiresAt,
+    rem,
+    nowMs,
+    nowMs,
+    String(ip || '').slice(0, 80),
+    String(ua || '').slice(0, 300),
+  );
   return { token, expiresAt, remember: Boolean(rem) };
 }
 
@@ -84,8 +95,13 @@ export async function readSession(cookieHeader) {
     } catch {}
     return { token, session: null, user: null, reason: 'expired' };
   }
-  const row = await q.get('SELECT id, username, display_name, avatar_color FROM users WHERE id = ?', session.user_id);
+  const row = await q.get('SELECT id, username, display_name, avatar_color, status FROM users WHERE id = ?', session.user_id);
   if (!row) return { token, session: null, user: null, reason: 'expired' };
+  if (row.status && row.status !== 'active') {
+    // 账号已被管理员禁用：会话记录保留到恢复账号时统一清理，期间任何请求都返回明确错误码 ACCOUNT_DISABLED
+    // （不立即删除记录，才能让旧会话拿到「已被禁用」而不是含糊的「登录已过期」）
+    return { token, session: null, user: null, reason: 'disabled' };
+  }
   return { token, session, user: toUser(row), reason: '' };
 }
 
@@ -119,9 +135,17 @@ export function clearCookieOptions() {
  */
 export async function touchSession(token, session, reply) {
   if (!token || !session) return;
+  const nowMs = Date.now();
+  // 活跃时间（供后台会话列表与「最近活跃」使用；最多每 60 秒写一次）
+  if (!session.last_seen_at || nowMs - Number(session.last_seen_at) > 60_000) {
+    try {
+      await q.run('UPDATE sessions SET last_seen_at = ? WHERE token = ?', nowMs, token);
+      session.last_seen_at = nowMs;
+    } catch {}
+  }
   const remember = Number(session.remember ?? 1) !== 0;
   const ttl = sessionTtl(remember);
-  const remaining = Number(session.expires_at) - Date.now();
+  const remaining = Number(session.expires_at) - nowMs;
   if (remaining > ttl / 2) return;
   const next = Date.now() + ttl;
   await q.run('UPDATE sessions SET expires_at = ? WHERE token = ?', next, token);
@@ -131,8 +155,12 @@ export async function touchSession(token, session, reply) {
 export async function requireUser(req, reply) {
   const { token, session, user, reason } = await readSession(req.headers.cookie);
   if (!user) {
-    // 浏览器里还留着失效 token：顺手清掉，并在文案上区分「没登录」与「登录已过期」
+    // 浏览器里还留着失效 token：顺手清掉，并在文案上区分「没登录」「登录已过期」与「账号已被禁用」
     if (token) reply.clearCookie(COOKIE_NAME, clearCookieOptions());
+    if (reason === 'disabled') {
+      reply.code(403).send({ error: '账号已被禁用，如有疑问请联系管理员', code: 'ACCOUNT_DISABLED' });
+      return null;
+    }
     const expired = reason === 'expired';
     reply.code(401).send({ error: expired ? '登录状态已过期，请重新登录' : '未登录', code: expired ? 'SESSION_EXPIRED' : 'NO_SESSION' });
     return null;
