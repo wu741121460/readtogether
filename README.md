@@ -91,10 +91,10 @@ node scripts/e2e-watch.mjs
 node scripts/watch-qa.mjs      # 需先 npm run build；约 2.5 分钟
 ```
 
-脚本自带隔离环境：临时 SQLite（不影响 `data/`）、本地源站替身（`KANJU_ORIGIN` 指向 `scripts/qa-mock-kanju.mjs`，可注入慢解析、失效地址、挂起不响应的卡顿线路、分页选集、官方线需登录 401 与源站 5xx）、独立端口服务端、两个独立 BrowserContext 的无头 Edge。共 **37 组 / 217 项断言**：
+脚本自带隔离环境：临时 SQLite（不影响 `data/`）、本地源站替身（`KANJU_ORIGIN` 指向 `scripts/qa-mock-kanju.mjs`，可注入慢解析、失效地址、挂起不响应的卡顿线路、分页选集、官方线需登录 401 与源站 5xx）、独立端口服务端、两个独立 BrowserContext 的无头 Edge。共 **39 组 / 240 项断言**：
 
-- **A 组（接口 / 状态机，112 项）**：权限与参数校验、慢解析起播不吞片头、seek 钳制、换线保留进度与回退、切集幂等、房间锁并发一致性、聊天限频/截断/隔离、失效线路强制重解析；综艺选集（分页取全 6 集、同号多集保留、按 `episodeToken` 精确起播/切换/幂等、不存在 token 404 不误落）、线路完整（4 官方 + 5 备用、重复地址去重、同 provider 多地址唯一 lineKey）、源站 5xx→502 与 404 的友好文案；**源站匿名会话**（服务端自动 `POST /v1/users/anonymous` 创建访客会话并携带 Cookie、需会话的官方线路恢复解析 `officialAuth=ok`、会话失效遇 401 自动重建并重试成功、匿名会话接口不可用且会话失效时退回直链优先兜底）；官方线路需登录（401）时自动顺延到第三方 m3u8 直链、显式选官方线仍可回退播放、纯官方线作品全部失败才报 502 并说明「要求登录 + 换备用线路」、记住受限后不再空等官方 401；**线路测速与排序**（`/api/watch/lines?probe=1`：快线 fast / 慢线 slow / 超时线 unknown / 404 坏线 dead 识别、官方推荐线仍排第一、直链按 快→慢→超时→坏 排序（实测能跑的慢线优先于探测超时的线）、5 分钟内命中缓存、不带 probe 也附带缓存结果、官方线可用时 `officialAuth=ok`、官方线 401 时默认起播直接选最快健康直链、无缓存时现场测速后再选、用户明确指定的直链不被排序覆盖、线路列表标明本集官方线需登录片源站 `officialAuth=login_required`）。
-- **B 组（双端浏览器，105 项）**：待机与起播、暂停/继续、拖动、换线、下一集、宽容带（≤0.5s）零干预不告警、0.55s 偏差 ≤8% 柔和变速追赶、3s 级偏差硬对齐与提示、断线重连补状态/补聊天、乱序响应防护、客户端时钟快 45s、失效片源自动重试、键盘与 ARIA、移动端 390/360px 无溢出、聊天 XSS、播完与重播、综艺选集 UI（宽按钮完整标题、仅 1 集点亮、9 条线路全部列出）、劣质线路卡顿看护（约 6s 换线面板且隐藏偏差胶囊、约 18s 自动换回官方线、手动「换一条线路」265ms 恢复）、全屏紧凑弹幕输入框（半透明、回车发送、两端收到、退出全屏移除）、全屏 3.5s 自动收起（点一下恢复、输入中/暂停不收起）、手机横屏全屏布局（844×390：底栏压薄、弹幕框 240×34px 贴进度条上方、自动隐藏）、iPhone 页面内全屏兜底（移除 Fullscreen API / Promise reject 时自动降级：fixed 铺满视口、锁滚动、保留控制栏与弹幕框、3.5s 自动隐藏、按钮退出恢复）、手动「旋转屏幕」按钮（竖屏点全屏保持竖屏不自动旋转；点旋转按钮：支持系统方向锁定的浏览器走真实横屏锁定，iPhone 等降级为虚拟横屏视口 844×390 按横屏布局完整重排（`.fs-land`，与真实横屏控制栏 96px / 弹幕框 240×34px 逐像素一致）、视频 `contain` 完整显示不裁切、提示同转、可拖视觉竖向进度条，再点转回竖屏；旋转态退出全屏/设备真横屏自动复位；非全屏直接点一步进入旋转全屏；横屏视口隐藏按钮）、返回书房与全程无异常/无非预期网络失败。
+- **A 组（接口 / 状态机，128 项）**：权限与参数校验、慢解析起播不吞片头、seek 钳制、换线保留进度与回退、切集幂等、房间锁并发一致性、聊天限频/截断/隔离、失效线路强制重解析；综艺选集（分页取全 6 集、同号多集保留、按 `episodeToken` 精确起播/切换/幂等、不存在 token 404 不误落）、线路完整（4 官方 + 5 备用、重复地址去重、同 provider 多地址唯一 lineKey）、源站 5xx→502 与 404 的友好文案；**源站匿名会话**（服务端自动 `POST /v1/users/anonymous` 创建访客会话并携带 Cookie、需会话的官方线路恢复解析 `officialAuth=ok`、会话失效遇 401 自动重建并重试成功、匿名会话接口不可用且会话失效时退回直链优先兜底）；官方线路需登录（401）时自动顺延到第三方 m3u8 直链、显式选官方线仍可回退播放、纯官方线作品全部失败才报 502 并说明「要求登录 + 换备用线路」、记住受限后不再空等官方 401；**线路测速与排序**（`/api/watch/lines?probe=1`：快线 fast / 慢线 slow / 超时线 unknown / 404 坏线 dead 识别、官方推荐线仍排第一、直链按 快→慢→超时→坏 排序（实测能跑的慢线优先于探测超时的线）、5 分钟内命中缓存、不带 probe 也附带缓存结果、官方线可用时 `officialAuth=ok`、官方线 401 时默认起播直接选最快健康直链、无缓存时现场测速后再选、用户明确指定的直链不被排序覆盖、线路列表标明本集官方线需登录片源站 `officialAuth=login_required`）；**登录态保持**（默认「保持登录」下发 `Max-Age=2592000` 持久 cookie 且入库 `remember=1`、`remember:false` 下发无 Max-Age 的会话 cookie 且服务端仅 12 小时、滑动续期：剩余不足一半时重发 cookie 并推后过期时间（仅本次会话续期仍不带 Max-Age）、有效期充足不重复写库、过期返回 401 `SESSION_EXPIRED` 并清理会话行与 cookie、伪造 token 清理、登出删会话；实测注册/登录/续期/过期/登出全链路）。
+- **B 组（双端浏览器，112 项）**：待机与起播、暂停/继续、拖动、换线、下一集、宽容带（≤0.5s）零干预不告警、0.55s 偏差 ≤8% 柔和变速追赶、3s 级偏差硬对齐与提示、断线重连补状态/补聊天、乱序响应防护、客户端时钟快 45s、失效片源自动重试、键盘与 ARIA、移动端 390/360px 无溢出、聊天 XSS、播完与重播、综艺选集 UI（宽按钮完整标题、仅 1 集点亮、9 条线路全部列出）、劣质线路卡顿看护（约 6s 换线面板且隐藏偏差胶囊、约 18s 自动换回官方线、手动「换一条线路」265ms 恢复）、全屏紧凑弹幕输入框（半透明、回车发送、两端收到、退出全屏移除）、全屏 3.5s 自动收起（点一下恢复、输入中/暂停不收起）、手机横屏全屏布局（844×390：底栏压薄、弹幕框 240×34px 贴进度条上方、自动隐藏）、iPhone 页面内全屏兜底（移除 Fullscreen API / Promise reject 时自动降级：fixed 铺满视口、锁滚动、保留控制栏与弹幕框、3.5s 自动隐藏、按钮退出恢复）、手动「旋转屏幕」按钮（竖屏点全屏保持竖屏不自动旋转；点旋转按钮：支持系统方向锁定的浏览器走真实横屏锁定，iPhone 等降级为虚拟横屏视口 844×390 按横屏布局完整重排（`.fs-land`，与真实横屏控制栏 96px / 弹幕框 240×34px 逐像素一致）、视频 `contain` 完整显示不裁切、提示同转、可拖视觉竖向进度条，再点转回竖屏；旋转态退出全屏/设备真横屏自动复位；非全屏直接点一步进入旋转全屏；横屏视口隐藏按钮）、登录页「保持登录」UI（默认勾选 + 30 天说明、密码管理器 name/autocomplete 属性、390px 无溢出；取消勾选→登录得到会话 cookie、刷新仍在线、退出后用户名回填+密码框自动聚焦+沿用勾选状态；勾选→约 30 天持久 cookie 且记住勾选；携带失效 cookie 打开自动回登录页并提示「登录状态已过期，请重新登录」）、返回书房与全程无异常/无非预期网络失败。
 
 结果写入 `screenshots/watch-qa-results.json`（含实测指标），截图在 `screenshots/qa/`。完整用例、缺陷清单与修复前后对比见 [`docs/watch-qa-report.md`](docs/watch-qa-report.md)。可选环境变量：`EDGE_PATH`、`QA_DEBUG_PORT`、`QA_MEDIA_DIR`、`QA_MEDIA_FILE`。
 
@@ -154,9 +154,18 @@ node scripts/watch-qa.mjs      # 需先 npm run build；约 2.5 分钟
 - **聊天与重连**：`watch_messages` 每书房保留最近 200 条；Socket `watch:hello`（回执后重新拉取历史消息、本端插入进房提示并广播 `watch:notice`）、`watch:chat`（250ms 限频、200 字截断）→ 广播 `watch:chat`。Socket 断线重连（非首次连接）后会自动重新 `watch:hello`，并重新拉取当前观看状态与历史消息，补齐离线期间对方的暂停/切集与发言。路由用 hash `#/watch`，从书房进入后点「书房」返回 `#/`。
 - **限制**：片源来自第三方聚合站 kanju42.com，仅供自用学习；第三方 m3u8 线路的稳定性不由本站保证；观看页依赖浏览器允许跨域直连源站 CDN（源站已返回 `Access-Control-Allow-Origin: *`）。
 
+### 登录态保持（记住我 / 密码管理器）
+
+- **保持登录（默认勾选）**：登录 / 注册默认 `remember=true`，会话 30 天有效且下发持久 cookie（`HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`，生产 HTTPS 带 `Secure`）；服务端 `sessions.expires_at` 同步 30 天。响应体带 `remember` 回执。
+- **仅本次会话**：登录页取消勾选后 `remember:false`，cookie 不写 `Max-Age`（关闭浏览器即失效），服务端会话最多保留 12 小时（`BRIEF_SESSION_HOURS`）。
+- **滑动续期**：`requireUser` 校验通过后调用 `touchSession`：剩余有效期不足一半时把 `expires_at` 推后一个完整周期并重发同 token cookie（保持登录 → 再续 30 天持久 cookie；仅本次会话 → 仍为会话 cookie）。阈值判定保证每半个周期最多写一次库；活跃用户不会被动掉线，超过 30 天不来才需要重新登录。
+- **过期与失效提示**：cookie 里的 token 已过期/不存在时返回 `401 { code: 'SESSION_EXPIRED', error: '登录状态已过期，请重新登录' }` 并清除该 cookie；从未登录返回 `code: 'NO_SESSION'`。前端登录页据此给出橙色提示条，而不是无声跳回登录页。
+- **记住账号与密码**：登录页记住上次用户名（`localStorage.rt_last_user`）与「保持登录」勾选状态（`rt_remember`），打开时自动回填用户名并聚焦密码框；**不保存明文密码**，密码交由浏览器 / 系统密码管理器（输入框具备 `name="username" / name="password"` 与标准 `autocomplete="username" / current-password / new-password`，表单带 `method="post"` 与真实提交按钮），下次访问自动填充。
+- 每次登录/注册顺手清理已过期会话行；协议仍为 httpOnly cookie，不把会话 token 放进 JS 可读存储。
+
 ### 数据模型（server/db.js）
 
-users(含 avatar_color) / sessions / rooms(6 位邀请码，最多 2 人) / room_members / books / progress(user+book 唯一；含 finished_at、opened_at) / annotations
+users(含 avatar_color) / sessions(含 remember 列：1=保持登录 / 0=仅本次会话) / rooms(6 位邀请码，最多 2 人) / room_members / books / progress(user+book 唯一；含 finished_at、opened_at) / annotations
 （type: highlight|underline|note|bookmark；cfi/page/text/note/color/tags/visibility=shared|private）。`ensureColumn` 负责旧库的轻量迁移（ADD COLUMN）。
 
 私密笔记只在 REST 查询层对本人可见；共享内容通过 `annotations:refresh` 实时刷新到两人界面。

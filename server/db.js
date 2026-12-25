@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
-  expires_at BIGINT NOT NULL
+  expires_at BIGINT NOT NULL,
+  remember INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS rooms (
   id TEXT PRIMARY KEY,
@@ -122,6 +123,8 @@ CREATE TABLE IF NOT EXISTS watch_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_watch_messages_room ON watch_messages(room_id, created_at);
 `);
+    // 轻量迁移：旧库的 sessions 表补 remember 列（1=保持登录 / 0=仅本次浏览器会话）
+    await pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remember INTEGER NOT NULL DEFAULT 1');
 
     const makeRunner = (client) => ({
       async all(sql, ...params) {
@@ -184,7 +187,8 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
-  expires_at INTEGER NOT NULL
+  expires_at INTEGER NOT NULL,
+  remember INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS rooms (
@@ -271,6 +275,7 @@ CREATE INDEX IF NOT EXISTS idx_watch_messages_room ON watch_messages(room_id, cr
   ensureColumn('users', 'avatar_color', "avatar_color TEXT NOT NULL DEFAULT ''");
   ensureColumn('progress', 'finished_at', 'finished_at INTEGER');
   ensureColumn('progress', 'opened_at', 'opened_at INTEGER');
+  ensureColumn('sessions', 'remember', 'remember INTEGER NOT NULL DEFAULT 1');
 
   const q = {
     async all(sql, ...params) {

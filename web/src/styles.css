@@ -153,6 +153,22 @@ img { -webkit-user-drag: none; }
   font-size: 12.5px; color: #b3402f; background: rgba(179, 64, 47, 0.08);
   padding: 9px 12px; border-radius: 10px; margin-bottom: 12px;
 }
+/* 登录页：上次登录过期提示 + 「保持登录」勾选行 */
+.auth-notice {
+  font-size: 12.5px; color: #8a5a2b; background: rgba(180, 110, 40, 0.1);
+  padding: 9px 12px; border-radius: 10px; margin-bottom: 12px; line-height: 1.5;
+}
+.auth-remember {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px;
+  margin: -2px 0 14px; padding: 0 2px; font-size: 13px; color: var(--ink);
+  cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent;
+}
+.auth-remember input[type="checkbox"] {
+  width: 17px; height: 17px; margin: 0; flex: none; accent-color: var(--accent); cursor: pointer;
+}
+.auth-remember em {
+  font-style: normal; font-size: 11.5px; color: var(--faint); margin-left: auto; text-align: right; line-height: 1.4;
+}
 .btn-primary {
   width: 100%; height: 50px; border-radius: 14px; background: var(--accent); color: #fff8ee;
   font-size: 15.5px; font-weight: 600; letter-spacing: 0.08em;

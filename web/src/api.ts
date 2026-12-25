@@ -1,8 +1,10 @@
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -38,7 +40,7 @@ export async function api<T = any>(path: string, options: { method?: string; bod
       504: '片源站响应超时（504），请稍后重试，或换一条线路',
       500: '服务暂时出了点问题（500），请稍后重试',
     };
-    throw new ApiError(data?.error || byStatus[res.status] || `请求失败（${res.status}），请稍后重试`, res.status);
+    throw new ApiError(data?.error || byStatus[res.status] || `请求失败（${res.status}），请稍后重试`, res.status, typeof data?.code === 'string' ? data.code : undefined);
   }
   return data as T;
 }

@@ -650,6 +650,111 @@ await group('A11', '线路测速与排序：/api/watch/lines?probe=1 标出 流�
   check('A11', '用户明确指定第三方直链时仍原样使用所选线路（不被测速排序覆盖）', st3.status === 200 && s3?.lineKey === 'altslow:m3u8' && s3?.lineLabel === '慢线路', `status=${st3.status} line=${s3?.lineKey}/${s3?.lineLabel}`);
 });
 
+/* ============================== A13 登录态保持（持久 cookie / 滑动续期 / 过期与登出） ============================== */
+await group('A13', '登录态保持：记住我（30 天持久 cookie 与滑动续期）vs 仅本次会话（无 Max-Age、12 小时）、过期提示与登出清理', async () => {
+  const sessRow = (token) => {
+    const db = openDb();
+    try {
+      return db.prepare('SELECT * FROM sessions WHERE token = ?').get(token);
+    } finally {
+      db.close();
+    }
+  };
+  const setExpiry = (token, at) => {
+    const db = openDb();
+    try {
+      db.prepare('UPDATE sessions SET expires_at = ? WHERE token = ?').run(at, token);
+    } finally {
+      db.close();
+    }
+  };
+  const rawFetch = async (method, p, body, cookie) => {
+    const res = await fetch(BASE + p, {
+      method,
+      headers: { ...(cookie ? { Cookie: cookie } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('set-cookie')].filter(Boolean);
+    let json = null;
+    const text = await res.text();
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {}
+    return { status: res.status, setCookies, json, text };
+  };
+  const sidOf = (setCookies) => {
+    const m = /rt_sid=([^;]+)/.exec(setCookies.find((c) => c.startsWith('rt_sid=')) || '');
+    return m ? m[1] : '';
+  };
+  const DAY = 24 * 3600 * 1000;
+
+  // 1) 注册默认 = 保持登录
+  const ra = await rawFetch('POST', '/api/auth/register', { username: 'authqa1', password: '123456', displayName: '甲' });
+  const scA = ra.setCookies.join(' | ');
+  const tokA = sidOf(ra.setCookies);
+  const rowA = sessRow(tokA);
+  check('A13', '注册（默认保持登录）：下发 rt_sid，HttpOnly + SameSite=Lax + Path=/，Max-Age=2592000（30 天）', ra.status === 200 && /HttpOnly/i.test(scA) && /SameSite=Lax/i.test(scA) && /Path=\//i.test(scA) && /Max-Age=2592000/i.test(scA) && tokA.length === 64, scA);
+  check('A13', '注册默认会话入库 remember=1，过期时间约 30 天后', Boolean(rowA) && Number(rowA.remember) === 1 && Math.abs(Number(rowA.expires_at) - (nowMs() + 30 * DAY)) < 60_000, rowA ? `remember=${rowA.remember} days=${((rowA.expires_at - nowMs()) / DAY).toFixed(4)}` : 'no row');
+  const meA = await rawFetch('GET', '/api/me', undefined, `rt_sid=${tokA}`);
+  check('A13', '带持久 cookie 访问 /api/me → 200 且返回本人', meA.status === 200 && meA.json?.user?.username === 'authqa1', `status=${meA.status}`);
+
+  // 2) remember:false = 仅本次浏览器会话
+  const rb = await rawFetch('POST', '/api/auth/register', { username: 'authqa2', password: '123456', remember: false });
+  const scB = rb.setCookies.join(' | ');
+  const tokB = sidOf(rb.setCookies);
+  const rowB = sessRow(tokB);
+  check('A13', '注册 remember:false：cookie 不带 Max-Age/Expires（关闭浏览器即失效），仍带 HttpOnly', rb.status === 200 && /rt_sid=/.test(scB) && !/Max-Age/i.test(scB) && !/Expires/i.test(scB) && /HttpOnly/i.test(scB), scB);
+  check('A13', 'remember:false 会话入库 remember=0，服务端有效期约 12 小时', Boolean(rowB) && Number(rowB.remember) === 0 && Math.abs(Number(rowB.expires_at) - (nowMs() + 12 * 3600 * 1000)) < 60_000, rowB ? `remember=${rowB.remember} hours=${((rowB.expires_at - nowMs()) / 3600000).toFixed(3)}` : 'no row');
+
+  // 3) 登录接口的 remember 开关 + 错误密码
+  const l1 = await rawFetch('POST', '/api/auth/login', { username: 'authqa1', password: '123456', remember: false });
+  const scL1 = l1.setCookies.join(' | ');
+  const tokL1 = sidOf(l1.setCookies);
+  const l2 = await rawFetch('POST', '/api/auth/login', { username: 'authqa1', password: '123456', remember: true });
+  const scL2 = l2.setCookies.join(' | ');
+  const tokL2 = sidOf(l2.setCookies);
+  check('A13', '登录 remember:false → 无 Max-Age 的会话 cookie；remember:true → Max-Age=2592000 的持久 cookie 且返回 remember=true', l1.status === 200 && /rt_sid=/.test(scL1) && !/Max-Age/i.test(scL1) && l2.status === 200 && /Max-Age=2592000/i.test(scL2) && l2.json?.remember === true && Boolean(tokL1) && Boolean(tokL2), `${scL1} || ${scL2}`);
+  const bad = await rawFetch('POST', '/api/auth/login', { username: 'authqa1', password: 'wrong-pass' });
+  check('A13', '密码错误仍返回 401「用户名或密码错误」且不下发 cookie', bad.status === 401 && /用户名或密码错误/.test(bad.json?.error || '') && bad.setCookies.length === 0, `status=${bad.status} setCookie=${bad.setCookies.join('|')}`);
+
+  // 4) 滑动续期：持久会话剩 2 天（< 15 天阈值）→ /api/me 触发续期，重发 30 天 cookie 并延长库内过期时间
+  setExpiry(tokL2, nowMs() + 2 * DAY);
+  const renew = await rawFetch('GET', '/api/me', undefined, `rt_sid=${tokL2}`);
+  const rowRenew = sessRow(tokL2);
+  const scRenew = renew.setCookies.join(' | ');
+  check('A13', '滑动续期（保持登录）：临期访问 /api/me 自动重发同一 token 的 30 天持久 cookie', renew.status === 200 && /rt_sid=([^;]+)/.exec(scRenew)?.[1] === tokL2 && /Max-Age=2592000/i.test(scRenew), scRenew);
+  check('A13', '滑动续期：库内 expires_at 被推后到约 30 天后（活跃用户不会被动掉线）', Boolean(rowRenew) && Math.abs(Number(rowRenew.expires_at) - (nowMs() + 30 * DAY)) < 60_000, rowRenew ? `days=${((rowRenew.expires_at - nowMs()) / DAY).toFixed(4)}` : 'no row');
+
+  // 5) 新鲜会话不重复续期（避免每个请求都写库/重发 cookie）
+  const fresh = await rawFetch('GET', '/api/me', undefined, `rt_sid=${tokA}`);
+  check('A13', '有效期充足（剩余 > 一半）时不续期、不重复下发 Set-Cookie', fresh.status === 200 && fresh.setCookies.length === 0, `status=${fresh.status} setCookie=${fresh.setCookies.join('|')}`);
+
+  // 6) 仅本次会话的滑动续期：仍不带 Max-Age（不把会话 cookie 误升级为持久 cookie）
+  setExpiry(tokB, nowMs() + 1 * 3600 * 1000);
+  const renewB = await rawFetch('GET', '/api/me', undefined, `rt_sid=${tokB}`);
+  const rowRenewB = sessRow(tokB);
+  const scRenewB = renewB.setCookies.join(' | ');
+  check('A13', '仅本次会话临期续期：重发 cookie 仍无 Max-Age，服务端推后到约 12 小时', renewB.status === 200 && /rt_sid=/.test(scRenewB) && !/Max-Age/i.test(scRenewB) && Boolean(rowRenewB) && Math.abs(Number(rowRenewB.expires_at) - (nowMs() + 12 * 3600 * 1000)) < 60_000, scRenewB);
+
+  // 7) 过期：401 + 过期文案 + 清 cookie + 清理会话行
+  setExpiry(tokL2, nowMs() - 1000);
+  const exp = await rawFetch('GET', '/api/me', undefined, `rt_sid=${tokL2}`);
+  const scExp = exp.setCookies.join(' | ');
+  check('A13', '会话过期：/api/me → 401 code=SESSION_EXPIRED「登录状态已过期，请重新登录」并清除 cookie', exp.status === 401 && exp.json?.code === 'SESSION_EXPIRED' && /已过期/.test(exp.json?.error || '') && /rt_sid=;/i.test(scExp), `status=${exp.status} json=${JSON.stringify(exp.json)} cookie=${scExp}`);
+  check('A13', '过期会话行被顺手清理（不再占用数据库）', !sessRow(tokL2), JSON.stringify(sessRow(tokL2) || null));
+
+  // 8) 未登录 / 伪造 token
+  const none = await rawFetch('GET', '/api/me');
+  check('A13', '没有任何 cookie：/api/me → 401 code=NO_SESSION「未登录」且不下发清除 cookie', none.status === 401 && none.json?.code === 'NO_SESSION' && none.setCookies.length === 0, `status=${none.status} json=${JSON.stringify(none.json)}`);
+  const forged = await rawFetch('GET', '/api/me', undefined, 'rt_sid=deadbeef');
+  check('A13', '伪造/已登出的 token：401 code=SESSION_EXPIRED 并清除该无效 cookie', forged.status === 401 && forged.json?.code === 'SESSION_EXPIRED' && /rt_sid=;/i.test(forged.setCookies.join(' | ')), `status=${forged.status} cookie=${forged.setCookies.join('|')}`);
+
+  // 9) 登出：删库 + 清 cookie
+  const out = await rawFetch('POST', '/api/auth/logout', {}, `rt_sid=${tokL1}`);
+  const afterOut = await rawFetch('GET', '/api/me', undefined, `rt_sid=${tokL1}`);
+  check('A13', '登出：清除 cookie 并删除服务端会话，旧 token 立即失效', out.status === 200 && /rt_sid=;/i.test(out.setCookies.join(' | ')) && !sessRow(tokL1) && afterOut.status === 401, `logoutSc=${out.setCookies.join('|')} after=${afterOut.status}`);
+});
+
 /* ============================== 浏览器前重置：清观看状态并重启服务（清空源站适配缓存） ============================== */
 clearWatchTables();
 mock.state.slowAMs = 0;
@@ -728,7 +833,8 @@ function hookEvents() {
     } else if (msg.method === 'Network.responseReceived') {
       const r = msg.params.response;
       if (r.status < 400 || /favicon/.test(r.url)) return;
-      if (/missing-retry\.mp4/.test(r.url)) {
+      // B26 登录态用例会有预期的 /api/me 401（登录过期 / 失效 cookie），单独归入预期列表
+      if (/missing-retry\.mp4/.test(r.url) || (r.status === 401 && /^https?:\/\/[^/]+\/api\/me(?:\?|$)/.test(r.url))) {
         results.expectedNet404.push(`[${who}] ${r.status} ${r.url.slice(0, 120)}`);
         return;
       }
@@ -1827,6 +1933,80 @@ if (!fs.existsSync(EDGE)) {
         await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false }, linPage.session).catch(() => {});
         await sleep(460);
       }
+    });
+
+    /* ---------- B26 登录态保持（真实登录页 + cookie 持久化 / 记住用户名） ---------- */
+    await group('B26', '登录页「保持登录」：默认勾选→30 天持久 cookie；取消→会话 cookie；刷新不掉线；记住用户名与勾选项；过期后登录页给出提示', async () => {
+      const auth = await newPage('auth', { width: 390, height: 844, mobile: true });
+      await cdp.send('Page.navigate', { url: `${BASE}/` }, auth.session);
+      await waitFor(auth.session, `document.querySelector('.auth-page form.auth-card')`, { timeout: 12000, label: '登录页加载' });
+      const ui0 = await ev(auth.session, `(() => { const cb = document.querySelector('.auth-remember input[type=checkbox]'); const u = document.querySelector('.auth-card input[name=username]'); const p = document.querySelector('.auth-card input[name=password]'); const f = document.querySelector('.auth-card'); return { cb: !!cb, checked: cb?.checked, label: (document.querySelector('.auth-remember') || {}).innerText || '', uname: u?.getAttribute('autocomplete'), pwd: p?.getAttribute('autocomplete'), names: !!u && !!p, formOk: f?.tagName === 'FORM' && f?.getAttribute('method') === 'post', note: (document.querySelector('.auth-note') || {}).innerText || '', overflow: document.documentElement.scrollWidth <= window.innerWidth + 1, focused: document.activeElement === u }; })()`);
+      check('B26', '登录页新增「保持登录」勾选框（默认勾选）并说明 30 天免登录；账号/密码框有 name 与标准 autocomplete（便于密码管理器保存与自动填充）', ui0.cb && ui0.checked === true && /保持登录/.test(ui0.label) && /30 天/.test(ui0.label) && ui0.uname === 'username' && ui0.pwd === 'current-password' && ui0.names && ui0.formOk, JSON.stringify(ui0));
+      check('B26', '登录页提示密码由密码管理器保存；390px 竖屏无横向溢出；无历史记录时自动聚焦用户名输入框', /密码管理器/.test(ui0.note) && ui0.overflow && ui0.focused === true, JSON.stringify({ note: ui0.note.slice(-44), overflow: ui0.overflow, focused: ui0.focused }));
+      await shot(auth.session, 'qa-16-login-remember.png');
+
+      // 准备一个可登录且已加入书房的账号（走公开注册接口 + 直接把新账号加入演示书房 r-a）
+      await fetch(`${BASE}/api/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'authui', password: '123456', displayName: '界面登录' }) });
+      {
+        const db = openDb();
+        try {
+          const u = db.prepare('SELECT id FROM users WHERE username = ?').get('authui');
+          if (u) db.prepare('INSERT OR IGNORE INTO room_members (room_id, user_id, joined_at) VALUES (?,?,?)').run('r-a', u.id, nowMs());
+        } finally {
+          db.close();
+        }
+      }
+
+      const cookiesOf = async () => (await cdp.send('Storage.getCookies', { browserContextId: auth.browserContextId })).cookies.filter((c) => c.name === 'rt_sid');
+      const submitLogin = async (user, pass) => {
+        await setInput(auth.session, '.auth-card input[name=username]', user);
+        await setInput(auth.session, '.auth-card input[name=password]', pass);
+        await ev(auth.session, `document.querySelector('.auth-card .btn-primary').click()`);
+        await waitFor(auth.session, `!document.querySelector('.auth-page') && !document.querySelector('.boot') && !!document.querySelector('.tabbar')`, { timeout: 15000, label: '登录成功进入首页' });
+      };
+
+      // 取消「保持登录」→ 浏览器会话 cookie
+      await ev(auth.session, `document.querySelector('.auth-remember input[type=checkbox]').click()`);
+      const offHint = await ev(auth.session, `document.querySelector('.auth-remember').innerText`);
+      await submitLogin('authui', '123456');
+      const c1 = await cookiesOf();
+      const ls1 = await ev(auth.session, `({ user: localStorage.getItem('rt_last_user'), rem: localStorage.getItem('rt_remember'), dump: JSON.stringify(Object.assign({}, localStorage)) })`);
+      check('B26', '取消「保持登录」后提示变为「仅本次有效」；登录成功得到会话 cookie（无过期时间、HttpOnly），本地只记用户名与勾选状态，不存密码', /仅本次有效/.test(offHint) && c1.length === 1 && c1[0].session === true && c1[0].httpOnly === true && ls1.user === 'authui' && ls1.rem === '0' && !ls1.dump.includes('123456'), JSON.stringify({ offHint, cookie: c1.map((c) => ({ session: c.session, httpOnly: c.httpOnly })), ls: { user: ls1.user, rem: ls1.rem } }));
+
+      // 刷新仍在登录态（会话 cookie 在本次浏览器会话内有效）
+      await cdp.send('Page.reload', {}, auth.session);
+      await waitFor(auth.session, `!!document.querySelector('.tabbar') && !document.querySelector('.auth-page')`, { timeout: 15000, label: '刷新后仍登录' });
+      check('B26', '刷新页面仍保持登录（不会一刷新就掉线）', true, 'tabbar 已渲染且无登录页');
+
+      // 退出登录 → 回到登录页：用户名回填、密码为空且自动聚焦、「保持登录」沿用取消状态、cookie 已清
+      await clickByText(auth.session, '.tabbar .tab-btn', '我的');
+      await waitFor(auth.session, `!!document.querySelector('.me-logout-btn')`, { timeout: 8000, label: '我的页' });
+      await clickSel(auth.session, '.me-logout-btn');
+      await waitFor(auth.session, `!!document.querySelector('.auth-page form.auth-card')`, { timeout: 10000, label: '回到登录页' });
+      await sleep(300);
+      const back = await ev(auth.session, `(() => { const cb = document.querySelector('.auth-remember input[type=checkbox]'); const u = document.querySelector('.auth-card input[name=username]'); const p = document.querySelector('.auth-card input[name=password]'); return { checked: cb?.checked, user: u?.value, pass: p?.value, focusPwd: document.activeElement === p, cookie: document.cookie }; })()`);
+      check('B26', '退出登录后：用户名自动回填为上次账号、密码框为空且自动聚焦、「保持登录」沿用上次取消状态，cookie 已清除', back.checked === false && back.user === 'authui' && back.pass === '' && back.focusPwd === true && !/rt_sid=/.test(back.cookie), JSON.stringify(back));
+
+      // 勾选「保持登录」重新登录 → 30 天持久 cookie
+      await ev(auth.session, `document.querySelector('.auth-remember input[type=checkbox]').click()`);
+      await setInput(auth.session, '.auth-card input[name=password]', '123456');
+      await ev(auth.session, `document.querySelector('.auth-card .btn-primary').click()`);
+      await waitFor(auth.session, `!document.querySelector('.auth-page') && !document.querySelector('.boot') && !!document.querySelector('.tabbar')`, { timeout: 15000, label: '勾选保持登录后进入首页' });
+      const c2 = await cookiesOf();
+      const ls2 = await ev(auth.session, `localStorage.getItem('rt_remember')`);
+      const days2 = c2[0] ? (c2[0].expires * 1000 - Date.now()) / 86400000 : 0;
+      check('B26', '勾选「保持登录」重新登录：rt_sid 变为持久 cookie（session=false、约 30 天过期、HttpOnly + SameSite=Lax），并记住勾选状态', c2.length === 1 && c2[0].session === false && days2 > 29.5 && days2 <= 30.1 && c2[0].httpOnly === true && c2[0].sameSite === 'Lax' && ls2 === '1', JSON.stringify({ cookie: c2.map((c) => ({ session: c.session, days: +((c.expires * 1000 - Date.now()) / 86400000).toFixed(2), sameSite: c.sameSite, httpOnly: c.httpOnly })), ls2 }));
+
+      // 携带失效登录态打开网站：登录页给出「登录已过期」提示
+      const expiredPage = await newPage('auth-expired', { width: 390, height: 844, mobile: true });
+      await cdp.send('Page.navigate', { url: `${BASE}/` }, expiredPage.session);
+      await waitFor(expiredPage.session, `!!document.querySelector('.auth-page')`, { timeout: 12000, label: '新会话打开登录页' });
+      await cdp.send('Network.setCookie', { name: 'rt_sid', value: 'expired-token-for-ui', url: BASE + '/', path: '/' }, expiredPage.session).catch(() => {});
+      await cdp.send('Page.reload', {}, expiredPage.session);
+      await waitFor(expiredPage.session, `!document.querySelector('.boot') && !!document.querySelector('.auth-page')`, { timeout: 12000, label: '过期后回到登录页' });
+      await sleep(500);
+      const notice = await ev(expiredPage.session, `({ notice: (document.querySelector('.auth-notice') || {}).innerText || '', hasAuth: !!document.querySelector('.auth-page') })`);
+      check('B26', '携带失效登录态打开网站：自动回到登录页并提示「登录状态已过期，请重新登录」', /登录状态已过期/.test(notice.notice) && notice.hasAuth === true, JSON.stringify(notice));
     });
 
     /* ---------- B17 返回书房与外层 UI / 页面健康度 ---------- */

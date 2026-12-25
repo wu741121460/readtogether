@@ -19,6 +19,7 @@ function parseWatchHash(): boolean {
 
 export default function App() {
   const [me, setMe] = useState<User | null | undefined>(undefined);
+  const [authNotice, setAuthNotice] = useState('');
   const [hasRoom, setHasRoom] = useState<boolean | null>(null);
   const [bookId, setBookId] = useState<string | null>(parseHash());
   const [watchOpen, setWatchOpen] = useState<boolean>(parseWatchHash());
@@ -49,8 +50,11 @@ export default function App() {
         setMe(res.user);
         return checkRoom();
       })
-      .catch(() => {
-        if (alive) setMe(null);
+      .catch((err: any) => {
+        if (!alive) return;
+        setMe(null);
+        // 区分「没登录过」与「上次登录已过期」，过期的顺手在登录页给出提示
+        if (err?.code === 'SESSION_EXPIRED') setAuthNotice(err.message || '登录状态已过期，请重新登录');
       });
     return () => {
       alive = false;
@@ -58,6 +62,7 @@ export default function App() {
   }, [checkRoom]);
 
   const onAuthed = (user: User) => {
+    setAuthNotice('');
     setMe(user);
     setHasRoom(null);
     checkRoom();
@@ -66,6 +71,7 @@ export default function App() {
   const onLogout = async () => {
     try { await api('/api/auth/logout', { body: {} }); } catch {}
     dropSocket();
+    setAuthNotice('');
     setMe(null);
     setHasRoom(null);
     if (window.location.hash) window.location.hash = '';
@@ -95,7 +101,7 @@ export default function App() {
     );
   }
 
-  if (!me) return <div className="app-shell"><AuthPage onDone={onAuthed} /></div>;
+  if (!me) return <div className="app-shell"><AuthPage onDone={onAuthed} notice={authNotice} /></div>;
 
   if (hasRoom === null) {
     return (

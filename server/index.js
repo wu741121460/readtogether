@@ -20,6 +20,7 @@ import {
   createSession,
   userFromCookie,
   cookieOptions,
+  clearCookieOptions,
   requireUser,
 } from './auth.js';
 import { parseEpub } from './epubMeta.js';
@@ -122,8 +123,13 @@ app.get('/health', async () => ({ ok: true, service: 'readtogether', db: DB_KIND
 
 /* ------------------------------- 认证 ------------------------------- */
 
+/** 顺手清掉已过期的会话行（登录/注册时低频率执行，失败不影响主流程） */
+function pruneExpiredSessions() {
+  q.run('DELETE FROM sessions WHERE expires_at < ?', now()).catch(() => {});
+}
+
 app.post('/api/auth/register', async (req, reply) => {
-  const { username = '', password = '', displayName = '' } = req.body || {};
+  const { username = '', password = '', displayName = '', remember } = req.body || {};
   const uname = String(username).trim();
   if (!/^[\w\u4e00-\u9fa5]{2,20}$/.test(uname)) {
     return reply.code(400).send({ error: '用户名需为 2–20 位中文、字母、数字或下划线' });
@@ -142,30 +148,36 @@ app.post('/api/auth/register', async (req, reply) => {
     hashPassword(String(password)),
     now(),
   );
-  const { token } = await createSession(id);
-  reply.setCookie(COOKIE_NAME, token, cookieOptions());
+  // 默认「保持登录」；显式传 remember:false 才只维持本次浏览器会话
+  const keep = remember !== false;
+  const { token } = await createSession(id, { remember: keep });
+  reply.setCookie(COOKIE_NAME, token, cookieOptions(keep));
+  pruneExpiredSessions();
   return { user: { id, username: uname, displayName: dn, avatarColor: toneFor(uname) } };
 });
 
 app.post('/api/auth/login', async (req, reply) => {
-  const { username = '', password = '' } = req.body || {};
+  const { username = '', password = '', remember } = req.body || {};
   const row = await q.get('SELECT * FROM users WHERE username = ?', String(username).trim());
   if (!row || !verifyPassword(String(password), row.password_hash)) {
     return reply.code(401).send({ error: '用户名或密码错误' });
   }
-  const { token } = await createSession(row.id);
-  reply.setCookie(COOKIE_NAME, token, cookieOptions());
-  return { user: publicUser(row) };
+  // 默认「保持登录」（30 天持久 cookie）；显式传 remember:false 时只用浏览器会话 cookie（关浏览器即登出）
+  const keep = remember !== false;
+  const { token } = await createSession(row.id, { remember: keep });
+  reply.setCookie(COOKIE_NAME, token, cookieOptions(keep));
+  pruneExpiredSessions();
+  return { user: publicUser(row), remember: keep };
 });
 
 app.post('/api/auth/logout', async (req, reply) => {
-  const cookie = req.headers.cookie || '';
-  const match = cookie.split(';').map((s) => s.trim()).find((s) => s.startsWith(`${COOKIE_NAME}=`));
-  if (match) {
-    const token = decodeURIComponent(match.slice(COOKIE_NAME.length + 1));
-    await q.run('DELETE FROM sessions WHERE token = ?', token);
+  const token = tokenFromCookie(req.headers.cookie);
+  if (token) {
+    try {
+      await q.run('DELETE FROM sessions WHERE token = ?', token);
+    } catch {}
   }
-  reply.clearCookie(COOKIE_NAME, { path: '/' });
+  reply.clearCookie(COOKIE_NAME, clearCookieOptions());
   return { ok: true };
 });
 
@@ -225,8 +237,8 @@ if (DEMO_MODE) {
   app.get('/api/demo-login', async (req, reply) => {
     const row = await q.get('SELECT * FROM users WHERE username = ?', String(req.query.as || ''));
     if (!row) return reply.code(404).send({ error: 'demo user not found' });
-    const { token } = await createSession(row.id);
-    reply.setCookie(COOKIE_NAME, token, cookieOptions());
+    const { token } = await createSession(row.id, { remember: true });
+    reply.setCookie(COOKIE_NAME, token, cookieOptions(true));
     return reply.redirect(String(req.query.next || '/'));
   });
 }
