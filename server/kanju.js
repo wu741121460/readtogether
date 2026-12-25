@@ -352,8 +352,15 @@ function healthKey(l) {
   return `${l.key}|${l.url || ''}`;
 }
 
+// 排序优先级：fast(0) → ok(1) → slow(2) → 尚未测出(2.5) → unknown(3，超时/测不准) → dead(4，4xx 不可用)
+// 实测能跑的慢线（几十 KB/s 仍能出画面）优先于探测超时的 unknown 线（多数是播放列表都拉不到的死线）。
 function healthRank(status) {
-  return status === 'fast' ? 0 : status === 'ok' ? 1 : status === 'slow' ? 3 : status === 'dead' ? 4 : 2;
+  if (status === 'fast') return 0;
+  if (status === 'ok') return 1;
+  if (status === 'slow') return 2;
+  if (status === 'unknown') return 3;
+  if (status === 'dead') return 4;
+  return 2.5;
 }
 
 /** 读取 url 的前若干字节并测 TTFB / 吞吐（超时前读到部分数据也按已读字节估算，用于识别慢线） */
@@ -534,7 +541,7 @@ async function probeLinesFor(token, lines, { force = false, onlyKey = '' } = {})
   return job;
 }
 
-/** 给线路挂上测速结果并排序：官方线在前（推荐优先），第三方直链按 实测流畅→可用→未测→较慢→不可用 排序 */
+/** 给线路挂上测速结果并排序：官方线在前（推荐优先），第三方直链按 流畅→可用→较慢→未测→超时未知→不可用 排序 */
 function attachHealth(rawLines, entry) {
   const map = entry?.map;
   const withHealth = rawLines.map((l) => {
@@ -559,7 +566,7 @@ function attachHealth(rawLines, entry) {
   return [...officials, ...sortedDirects];
 }
 
-export async function getLines(episodeToken, { force = false, probe = false, focus = '' } = {}) {
+export async function getLines(episodeToken, { force = false, probe = false, focus = '', auth = false } = {}) {
   const token = String(episodeToken || '').trim();
   if (!token || token.length > 400) throw new WatchError('集数标识无效', 400);
   const key = `lines:${token}`;
@@ -598,18 +605,70 @@ export async function getLines(episodeToken, { force = false, probe = false, foc
   } else {
     raw = await cached(key, 10 * 60 * 1000, fetchLines);
   }
-  let entry = healthStore.get(token);
-  if (probe) entry = await probeLinesFor(token, raw.lines, { force, onlyKey: focus });
-  return { token, lines: attachHealth(raw.lines, entry), probedAt: entry?.at || 0 };
+  // 官方线路是否需要登录片源站：已有记录直接返回；auth=true（线路面板测速 / 慢线建议）时确认一次（与直链测速并行）
+  const hasOfficial = raw.lines.some((l) => l.official);
+  const needAuthCheck = auth && hasOfficial;
+  const probeJob = probe ? probeLinesFor(token, raw.lines, { force, onlyKey: focus }) : Promise.resolve(healthStore.get(token));
+  const authJob = needAuthCheck
+    ? checkOfficialAuth(token, raw.lines, { force }).catch(() => null)
+    : Promise.resolve(null);
+  const [entry, authState] = await Promise.all([probeJob, authJob]);
+  const officialAuth = authState || getOfficialAuth(token) || 'unknown';
+  return { token, lines: attachHealth(raw.lines, entry), probedAt: entry?.at || 0, officialAuth };
 }
 
 // 官方线路可能因源站策略（例如要求登录源站账号后播放，resolve-line 返回 401 playback_user_session_required）
 // 整体不可用：记住最近一次确认时间，短时间内直接优先第三方直链，避免每次起播/切集都白等一次 401。
+// 注意：源站通常只对前几集（试看集）开放官方线路，后续集数一律 401「该内容需要登录后播放」，
+// 因此除了全局标记，还按集记录官方线路的登录要求，供 /api/watch/lines 与前端线路列表提示使用。
 let officialLoginBlockedUntil = 0;
+const OFFICIAL_AUTH_TTL = 5 * 60 * 1000;
+const officialAuthStore = new Map(); // episodeToken -> { state: 'login_required' | 'ok', at }
 
-async function resolveTicket(l, force) {
+function rememberOfficialAuth(token, state) {
+  if (!token) return;
+  officialAuthStore.set(token, { state, at: Date.now() });
+  if (officialAuthStore.size > 400) {
+    for (const [k] of [...officialAuthStore.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, 80)) officialAuthStore.delete(k);
+  }
+}
+
+function getOfficialAuth(token) {
+  const hit = officialAuthStore.get(token);
+  if (!hit) return null;
+  if (Date.now() - hit.at > OFFICIAL_AUTH_TTL) {
+    officialAuthStore.delete(token);
+    return null;
+  }
+  return hit.state;
+}
+
+// 判定某一集官方线路是否要求登录（供线路列表角标 / 慢线换线建议用）：
+// 只试一条（优先推荐线，命中已解析缓存时不发请求）；只有明确收到 401 playback_user_session_required 才判为 login_required，
+// 其它错误（429 / 404 / 网络超时）保持未知，不误报「需登录」；force=true 时忽略本地判定重新确认。
+async function checkOfficialAuth(token, lines, { force = false } = {}) {
+  const known = force ? null : getOfficialAuth(token);
+  if (known) return known;
+  const first = lines.find((l) => l.official && l.mode !== 'direct' && l.ticket);
+  if (!first) return null;
+  try {
+    // 只做探测，不写入解析地址缓存（真正起播时再换一次签名地址即可，避免探测结果被当成可用线路复用）
+    await resolveTicket(first, force, { noCache: true });
+    rememberOfficialAuth(token, 'ok');
+    return 'ok';
+  } catch (e) {
+    if (e?.code === 'playback_user_session_required') {
+      rememberOfficialAuth(token, 'login_required');
+      officialLoginBlockedUntil = Date.now() + 5 * 60 * 1000;
+      return 'login_required';
+    }
+    return null;
+  }
+}
+
+async function resolveTicket(l, force, { noCache = false } = {}) {
   const cacheKey = `play:${l.ticket}`;
-  const hit = force ? undefined : cacheGet(cacheKey);
+  const hit = force || noCache ? undefined : cacheGet(cacheKey);
   if (hit) return hit;
   const r = await upstreamJson('/v1/playback/resolve-line?view=compact', {
     method: 'POST',
@@ -636,7 +695,7 @@ async function resolveTicket(l, force) {
     expiresAt,
   };
   const ttl = expiresAt ? Math.max(30_000, expiresAt - Date.now() - 120_000) : 8 * 60 * 1000;
-  cacheSet(cacheKey, out, ttl);
+  if (!noCache) cacheSet(cacheKey, out, ttl);
   return out;
 }
 
@@ -690,17 +749,22 @@ export async function resolvePlay(episodeToken, preferredKey, { force = false } 
         }
         return { url: l.url, kind: l.kind, lineKey: l.key, lineLabel: l.label, expiresAt: null };
       }
-      // 用户明确指定的线路总试一次；有直链兜底时，其余官方线在已确认「需要登录」或已失败 3 次后不再逐个尝试
+      // 用户明确指定的线路总试一次；有直链兜底时，其余官方线在已确认「需要登录」（全局或本集）或已失败 3 次后不再逐个尝试
       // （没有直链可用时必须把官方线试完，才能给出准确的失败原因）
-      const explicit = l === preferred || (!preferred && l === selected);
-      if (!explicit && hasDirect && (officialLoginBlockedUntil > Date.now() || officialTries >= 3)) continue;
+      const explicit = l === preferred || (!preferred && l === selected && getOfficialAuth(token) !== 'login_required');
+      if (!explicit && hasDirect && (officialLoginBlockedUntil > Date.now() || getOfficialAuth(token) === 'login_required' || officialTries >= 3)) continue;
       officialTries += 1;
       try {
-        return await resolveTicket(l, force);
+        const out = await resolveTicket(l, force);
+        rememberOfficialAuth(token, 'ok');
+        return out;
       } catch (e) {
         failed.add(l.key);
         lastErr = e;
-        if (e?.code === 'playback_user_session_required') officialLoginBlockedUntil = Date.now() + 5 * 60 * 1000;
+        if (e?.code === 'playback_user_session_required') {
+          officialLoginBlockedUntil = Date.now() + 5 * 60 * 1000;
+          rememberOfficialAuth(token, 'login_required');
+        }
       }
     }
     if (needProbe && !probedOnce) {

@@ -117,6 +117,7 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
         { provider_id: 'official-probe', play_from: 'main', label: '官方线路 A', url_kind: 'mp4', url: 'resolve://tProbeMain', selected: true },
         { provider_id: 'altdead', play_from: 'm3u8', label: '坏线路（404）', url_kind: 'm3u8', url: `${base}/probe/dead/index.m3u8` },
         { provider_id: 'altslow', play_from: 'm3u8', label: '慢线路', url_kind: 'm3u8', url: `${base}/probe/slow/index.m3u8` },
+        { provider_id: 'althang', play_from: 'm3u8', label: '超时线路', url_kind: 'm3u8', url: `${base}/probe/hang/index.m3u8` },
         { provider_id: 'altfast', play_from: 'm3u8', label: '快线路', url_kind: 'm3u8', url: `${base}/probe/fast/index.m3u8` },
       ];
     }
@@ -239,13 +240,18 @@ export async function startMockKanju({ mediaDir, mediaFile = 'trailer.mp4' } = {
         return sendJson(res, 200, { line: { url: `${base}/media/${mediaFile}?line=${tag}&n=${seq}`, url_kind: 'mp4' } });
       }
 
-      // 线路测速用本地 HLS 样例：快线（立即返回 200KB 分片）、慢线（每 250ms 滴 4KB）、坏线（404）
+      // 线路测速用本地 HLS 样例：快线（立即返回 200KB 分片）、慢线（每 250ms 滴 4KB）、坏线（404）、超时线（永不响应）
       if (req.method === 'GET' && p.startsWith('/probe/')) {
         const rest = p.slice('/probe/'.length);
         const playlist = (seg) => `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4.0,\n${seg}\n#EXT-X-ENDLIST\n`;
         if (rest === 'dead/index.m3u8') {
           res.writeHead(404, { 'Content-Type': 'text/plain' });
           return res.end('not found');
+        }
+        if (rest === 'hang/index.m3u8') {
+          // 一直不返回响应头：服务端测速 2.5s 超时后应判为 unknown（超时/测不准），排序需排在实测较慢的线之后
+          res.on('close', () => {});
+          return;
         }
         if (rest === 'fast/index.m3u8' || rest === 'slow/index.m3u8') {
           res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });

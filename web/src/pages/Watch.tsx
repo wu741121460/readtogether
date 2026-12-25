@@ -30,6 +30,9 @@ type LineHealth = {
   detail?: string;
 };
 
+// 本集官方线路在片源站的状态：login_required = 片源站要求登录其账号（通常只有前几集可免费试看）
+type OfficialAuth = 'login_required' | 'ok' | 'unknown';
+
 interface WatchLine {
   key: string;
   label: string;
@@ -45,6 +48,7 @@ const LINE_HEALTH_BADGE: Record<string, { cls: string; text: string }> = {
   fast: { cls: 'ok', text: '流畅' },
   ok: { cls: 'ok', text: '可用' },
   slow: { cls: 'warn', text: '较慢' },
+  unknown: { cls: 'warn', text: '超时' },
   dead: { cls: 'bad', text: '不可用' },
 };
 
@@ -66,6 +70,7 @@ function lineHealthDesc(l: WatchLine): string {
   const sp = fmtKbps(h.kbps);
   if (h.status === 'dead') return ' · 当前不可用';
   if (h.status === 'slow') return ` · 较慢${sp ? `（${sp}）` : ''}`;
+  if (h.status === 'unknown') return ' · 测速超时（可能不可用）';
   if (h.status === 'fast' || h.status === 'ok') return sp ? ` · 实测 ${sp}` : '';
   return '';
 }
@@ -75,6 +80,7 @@ function lineHealthTitle(l: WatchLine): string {
   const h = l.health;
   const sp = fmtKbps(h.kbps);
   if (h.status === 'dead') return `测速不可用${h.detail ? `：${h.detail}` : ''}`;
+  if (h.status === 'unknown') return `测速超时或连接失败${h.detail ? `：${h.detail}` : ''}，可能很慢或不可用`;
   if (h.status === 'slow') return `实测较慢${sp ? `（约 ${sp}）` : ''}，建议换用上方流畅线路`;
   if (h.status === 'fast' || h.status === 'ok') {
     return `实测${h.status === 'fast' ? '流畅' : '可用'}${sp ? `（约 ${sp}` : '（'}${h.pingMs ? `，首字节 ${h.pingMs}ms` : ''}）`;
@@ -767,8 +773,8 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
       return;
     }
     let alive = true;
-    // 只测当前在播线路（focus）：结果最快返回，不必等所有线路测完
-    api<{ lines: WatchLine[] }>(`/api/watch/lines?token=${encodeURIComponent(watchToken)}&probe=1&focus=${encodeURIComponent(watchLineKey)}`)
+    // 只测当前在播线路（focus）：结果最快返回，不必等所有线路测完；同时确认官方线路是否要求登录片源站
+    api<{ lines: WatchLine[]; officialAuth?: OfficialAuth }>(`/api/watch/lines?token=${encodeURIComponent(watchToken)}&probe=1&focus=${encodeURIComponent(watchLineKey)}`)
       .then((r) => {
         if (!alive) return;
         const lines = r.lines || [];
@@ -778,9 +784,11 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
           setLineHint(null);
           return;
         }
-        // 优先官方线（列表已把官方推荐线排在最前）；没有官方线时选实测流畅/可用的其它直链
+        // 官方线可用时优先官方线（列表已把官方推荐线排在最前）；官方线要求登录片源站或没有官方线时，
+        // 选实测流畅/可用的其它直链（不能建议一条点了必然 401 回退的官方线）
+        const officialUsable = r.officialAuth !== 'login_required';
         const target =
-          lines.find((l) => l.official && l.key !== watchLineKey) ||
+          (officialUsable ? lines.find((l) => l.official && l.key !== watchLineKey) : null) ||
           lines.find((l) => l.key !== watchLineKey && (l.health?.status === 'fast' || l.health?.status === 'ok'));
         if (!target) {
           setLineHint(null);
@@ -1859,6 +1867,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     linesLoading: boolean;
     probing: boolean;
     probed: boolean;
+    officialAuth: OfficialAuth;
     episode: number;
     episodeToken: string;
     lineKey: string;
@@ -1882,7 +1891,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     if (!workId || !token) return;
     const seq = ++probeSeqRef.current;
     setExp((prev) => (prev && prev.episodeToken === token ? { ...prev, probing: true } : prev));
-    api<{ lines: WatchLine[]; probedAt?: number }>(`/api/watch/lines?token=${encodeURIComponent(token)}&probe=1${refresh ? '&refresh=1' : ''}`)
+    api<{ lines: WatchLine[]; probedAt?: number; officialAuth?: OfficialAuth }>(`/api/watch/lines?token=${encodeURIComponent(token)}&probe=1${refresh ? '&refresh=1' : ''}`)
       .then((r) => {
         if (seq !== probeSeqRef.current || selIdRef.current !== workId) return;
         const nextLines = (r.lines || []).filter((l) => l && l.key);
@@ -1890,7 +1899,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
         setExp((prev) => {
           if (!prev || prev.episodeToken !== token) return prev;
           const keep = nextLines.some((l) => l.key === prev.lineKey) ? prev.lineKey : pickDefaultLine(nextLines, '');
-          return { ...prev, lines: nextLines, lineKey: keep, probing: false, probed: true };
+          return { ...prev, lines: nextLines, lineKey: keep, probing: false, probed: true, officialAuth: r.officialAuth || 'unknown' };
         });
       })
       .catch(() => {
@@ -1910,15 +1919,17 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     const sameWork = !!cur && cur.workId === work.id;
     const ep = sameWork && cur ? cur.episode : 1;
     const epTok = sameWork && cur ? cur.episodeToken : '';
-    setExp({ loading: true, error: '', work: null, lines: [], linesLoading: true, probing: false, probed: false, episode: ep, episodeToken: epTok, lineKey: sameWork && cur ? cur.lineKey : '' });
+    setExp({ loading: true, error: '', work: null, lines: [], linesLoading: true, probing: false, probed: false, officialAuth: 'unknown', episode: ep, episodeToken: epTok, lineKey: sameWork && cur ? cur.lineKey : '' });
     try {
       const d = await fetchDetail(work.id);
       if (selIdRef.current !== work.id) return;
       const epObj = (epTok && d.episodes.find((e) => e.token === epTok)) || d.episodes.find((e) => e.number === ep) || d.episodes[0];
       let lines: WatchLine[] = [];
+      let officialAuth: OfficialAuth = 'unknown';
       try {
-        const r = await api<{ lines: WatchLine[] }>(`/api/watch/lines?token=${encodeURIComponent(epObj.token)}`);
+        const r = await api<{ lines: WatchLine[]; officialAuth?: OfficialAuth }>(`/api/watch/lines?token=${encodeURIComponent(epObj.token)}`);
         lines = r.lines || [];
+        officialAuth = r.officialAuth || 'unknown';
       } catch {
         lines = [];
       }
@@ -1935,6 +1946,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
               linesLoading: false,
               probing: false,
               probed: false,
+              officialAuth,
               lineKey: pickDefaultLine(lines, prev.lineKey),
               error: lines.length ? '' : '没有取到可用线路，请稍后再试',
             }
@@ -1953,11 +1965,12 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
     const curWork = exp?.work;
     if (!curWork || !workId || !epObj?.token) return;
     const prevLine = exp.lineKey;
-    setExp((prev) => (prev ? { ...prev, episode: epObj.number, episodeToken: epObj.token, linesLoading: true, probing: false, probed: false, error: '' } : prev));
+    setExp((prev) => (prev ? { ...prev, episode: epObj.number, episodeToken: epObj.token, linesLoading: true, probing: false, probed: false, officialAuth: 'unknown', error: '' } : prev));
     try {
-      const r = await api<{ lines: WatchLine[] }>(`/api/watch/lines?token=${encodeURIComponent(epObj.token)}`);
+      const r = await api<{ lines: WatchLine[]; officialAuth?: OfficialAuth }>(`/api/watch/lines?token=${encodeURIComponent(epObj.token)}`);
       if (selIdRef.current !== workId) return;
       const lines = r.lines || [];
+      const officialAuth: OfficialAuth = r.officialAuth || 'unknown';
       setExp((prev) => {
         // 用户可能连续点了另一集：迟到的旧响应不能覆盖新选中的集
         if (!prev || prev.episodeToken !== epObj.token) return prev;
@@ -1967,6 +1980,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
           linesLoading: false,
           probing: false,
           probed: false,
+          officialAuth,
           lineKey: pickDefaultLine(lines, prevLine),
           error: lines.length ? '' : '没有取到可用线路，请稍后再试',
         };
@@ -2413,21 +2427,25 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
                   exp.lines.map((l) => {
                     const hb = lineHealthBadge(l);
                     const hTitle = lineHealthTitle(l);
+                    const needLogin = !!l.official && exp.officialAuth === 'login_required';
+                    const kindText = l.official
+                      ? `官方线路 · ${l.quality || '高清'} · ${l.kind === 'm3u8' ? 'HLS' : 'MP4'}`
+                      : `第三方备用线路 · m3u8 直连${lineHealthDesc(l)}`;
                     return (
                       <button
                         key={l.key}
                         type="button"
-                        className={`src${exp.lineKey === l.key ? ' on' : ''}`}
-                        title={`${l.label} · ${l.kind === 'm3u8' ? '第三方 m3u8 直连' : '官方线路 MP4'}${hTitle ? ` · ${hTitle}` : ''}`}
+                        className={`src${exp.lineKey === l.key ? ' on' : ''}${needLogin ? ' needlogin' : ''}`}
+                        title={`${l.label} · ${l.kind === 'm3u8' ? (l.official ? '官方 HLS 线路' : '第三方 m3u8 直连') : '官方线路 MP4'}${needLogin ? ' · 片源站要求登录（一般仅前几集可免费试看），播放时会自动改用备用线路' : ''}${hTitle ? ` · ${hTitle}` : ''}`}
                         onClick={() => pickLine(l.key)}
                       >
                         <span className="radio" />
                         <span className="sname">
                           <b>{l.label}</b>
-                          <span className="sd">{l.kind === 'm3u8' ? `第三方备用线路 · m3u8 直连${lineHealthDesc(l)}` : `官方线路 · ${l.quality || '高清'} · MP4`}</span>
+                          <span className="sd">{kindText}{needLogin ? ' · 片源站要求登录（试看集除外），播放时会自动改用备用线路' : ''}</span>
                         </span>
                         <span className="st">
-                          {hb ? <span className={`badge ${hb.cls}`}>{hb.text}</span> : null}
+                          {needLogin ? <span className="badge warn">需登录</span> : hb ? <span className={`badge ${hb.cls}`}>{hb.text}</span> : null}
                           {l.selected ? <span className="badge ok">推荐</span> : l.official ? <span className="badge ok">官方</span> : <span className="badge mut">备用</span>}
                         </span>
                       </button>
@@ -2442,7 +2460,7 @@ export function WatchPage({ user, onBack }: { user: User; onBack: () => void }) 
                 {exp.error && !exp.linesLoading
                   ? exp.error
                   : exp.lines.length
-                    ? `已选：${epLabelOf(work, exp.episodeToken)} · ${exp.lines.find((l) => l.key === exp.lineKey)?.label || ''}（共 ${exp.lines.length} 条线路${exp.probing ? ' · 正在实测各线路速度…' : exp.probed ? ' · 已按实测速度排序' : ''}）`
+                    ? `${exp.officialAuth === 'login_required' ? '本集官方线路需登录片源站（一般仅前几集可免费试看），播放时会自动改用备用线路。' : ''}已选：${epLabelOf(work, exp.episodeToken)} · ${exp.lines.find((l) => l.key === exp.lineKey)?.label || ''}（共 ${exp.lines.length} 条线路${exp.probing ? ' · 正在实测各线路速度…' : exp.probed ? ' · 已按实测速度排序' : ''}）`
                     : '选好集数与线路后，这块屏幕会对书房里的两个人同时起播'}
               </div>
               {exp.lines.length && !exp.linesLoading ? (

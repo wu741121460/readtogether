@@ -203,7 +203,9 @@ export function registerWatch({ app, io, requireUser, getMembership, newId }) {
       const probe = req.query?.probe === '1' || req.query?.probe === 'true';
       const force = req.query?.refresh === '1' || req.query?.refresh === 'true';
       const focus = String(req.query?.focus || '');
-      const out = await getLines(String(req.query?.token || ''), { force, probe, focus });
+      // probe（线路面板测速 / 慢线换线建议）顺带确认本集官方线路是否要求登录片源站；auth=1 可单独触发
+      const auth = probe || req.query?.auth === '1' || req.query?.auth === 'true';
+      const out = await getLines(String(req.query?.token || ''), { force, probe, focus, auth });
       if (process.env.WATCH_DEBUG && probe) {
         const cnt = {};
         for (const l of out.lines) if (l.health) cnt[l.health.status] = (cnt[l.health.status] || 0) + 1;

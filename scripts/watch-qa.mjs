@@ -584,7 +584,7 @@ await group('A09', '综艺选集（同号多集/长标题/分页）、线路完�
   check('A09', '源站 404 → 404 且文案说明「没有这部片或这一集」并给出换片/刷新建议', e404.status === 404 && /（404）/.test(e404.json?.error || '') && /(换一部片|刷新片库)/.test(e404.json?.error || ''), `status=${e404.status} error=${e404.json?.error}`);
 });
 
-await group('A11', '线路测速与排序：/api/watch/lines?probe=1 标出 流畅/较慢/不可用 并重排；官方受限时默认挑最快的健康直链', async () => {
+await group('A11', '线路测速与排序：/api/watch/lines?probe=1 标出 流畅/较慢/超时/不可用 并重排；官方受限时默认挑最快的健康直链', async () => {
   const t0 = nowMs();
   const r = await call(linCookie, 'GET', '/api/watch/lines?token=tok-w-probe-1&probe=1');
   const ms = nowMs() - t0;
@@ -593,14 +593,15 @@ await group('A11', '线路测速与排序：/api/watch/lines?probe=1 标出 流�
   const alts = lines.filter((l) => !l.official);
   const byLabel = Object.fromEntries(alts.map((l) => [l.label, l]));
   results.info.probeLines = { ms, status: r.status, order: lines.map((l) => `${l.label}:${l.health?.status || '-'}:${l.health?.kbps || 0}`), probedAt: r.json?.probedAt };
-  check('A11', '线路列表完整（1 官方 + 3 直链）且带 probedAt', r.status === 200 && official.length === 1 && alts.length === 3 && Number(r.json?.probedAt) > 0, `status=${r.status} official=${official.length} alt=${alts.length} probedAt=${r.json?.probedAt}`);
-  check('A11', '测速结果：快线路=fast、慢线路=slow、404 坏线路=dead', byLabel['快线路']?.health?.status === 'fast' && byLabel['慢线路']?.health?.status === 'slow' && byLabel['坏线路（404）']?.health?.status === 'dead', alts.map((l) => `${l.label}=${l.health?.status}/${l.health?.kbps}KB/s`).join(' | '));
-  check('A11', '排序：官方推荐线仍第一；直链按 快线路 → 慢线路 → 坏线路（坏线沉底）', lines[0]?.official === true && lines[0]?.selected === true && alts.map((l) => l.label).join('>') === '快线路>慢线路>坏线路（404）', lines.map((l) => l.label).join(' > '));
+  check('A11', '线路列表完整（1 官方 + 4 直链）且带 probedAt', r.status === 200 && official.length === 1 && alts.length === 4 && Number(r.json?.probedAt) > 0, `status=${r.status} official=${official.length} alt=${alts.length} probedAt=${r.json?.probedAt}`);
+  check('A11', '测速结果：快线路=fast、慢线路=slow、超时线路=unknown、404 坏线路=dead', byLabel['快线路']?.health?.status === 'fast' && byLabel['慢线路']?.health?.status === 'slow' && byLabel['超时线路']?.health?.status === 'unknown' && byLabel['坏线路（404）']?.health?.status === 'dead', alts.map((l) => `${l.label}=${l.health?.status}/${l.health?.kbps}KB/s`).join(' | '));
+  check('A11', '排序：官方推荐线仍第一；直链按 快线路 → 慢线路 → 超时线路 → 坏线路（实测能跑的慢线优先于探测超时的线，坏线沉底）', lines[0]?.official === true && lines[0]?.selected === true && alts.map((l) => l.label).join('>') === '快线路>慢线路>超时线路>坏线路（404）', lines.map((l) => l.label).join(' > '));
   const r2 = await call(linCookie, 'GET', '/api/watch/lines?token=tok-w-probe-1&probe=1');
   check('A11', '5 分钟内重复测速命中缓存（probedAt 不变、响应很快）', r2.status === 200 && r2.json?.probedAt === r.json?.probedAt && nowMs() - t0 < 12000, `p1=${r.json?.probedAt} p2=${r2.json?.probedAt}`);
   const r3 = await call(linCookie, 'GET', '/api/watch/lines?token=tok-w-probe-1');
   const a3 = (r3.json?.lines || []).filter((l) => !l.official);
-  check('A11', '不带 probe 的线路请求也会附带已缓存的测速结果并保持排序', a3.map((l) => l.label).join('>') === '快线路>慢线路>坏线路（404）' && a3[0]?.health?.status === 'fast' && a3[2]?.health?.status === 'dead', a3.map((l) => `${l.label}=${l.health?.status}`).join(' | '));
+  check('A11', '不带 probe 的线路请求也会附带已缓存的测速结果并保持排序', a3.map((l) => l.label).join('>') === '快线路>慢线路>超时线路>坏线路（404）' && a3[0]?.health?.status === 'fast' && a3[3]?.health?.status === 'dead', a3.map((l) => `${l.label}=${l.health?.status}`).join(' | '));
+  check('A11', '官方线路可解析时线路列表标明 officialAuth=ok（前端不显示「需登录」角标）', r.json?.officialAuth === 'ok', `officialAuth=${r.json?.officialAuth}`);
 
   // 官方线需登录（401）：默认起播应跳过坏线/慢线，直接选实测最快的健康直链（已有测速缓存）
   mock.state.officialLoginRequired = true;
@@ -1843,6 +1844,11 @@ if (!fs.existsSync(EDGE)) {
         const st4 = await call(linCookie, 'POST', '/api/watch/control', { action: 'line', lineKey: 'altlogin:m3u8', position: 0 });
         const s4 = st4.json?.state;
         check('A10', '明确选择第三方直链时原样使用所选线路（altlogin:m3u8 / 备用线路 甲）', st4.status === 200 && s4?.lineKey === 'altlogin:m3u8' && s4?.lineLabel === '备用线路 甲' && s4?.lineKind === 'm3u8', `status=${st4.status} line=${s4?.lineKey} label=${s4?.lineLabel}`);
+
+        // 4.5) 线路列表接口能识别本集官方线路要求登录片源站（供前端「需登录」角标与慢线建议避开官方线）
+        const rlA = await call(linCookie, 'GET', '/api/watch/lines?token=tok-w-login-1&auth=1');
+        const rlA2 = await call(linCookie, 'GET', '/api/watch/lines?token=tok-w-login-1');
+        check('A10', '线路列表标明本集官方线路需登录片源站（officialAuth=login_required），官方线仍保留在列表中，不带 auth 也返回已缓存判定', rlA.status === 200 && rlA.json?.officialAuth === 'login_required' && rlA2.json?.officialAuth === 'login_required' && (rlA.json?.lines || []).filter((l) => l.official).length >= 2, `status=${rlA.status} officialAuth=${rlA.json?.officialAuth} cached=${rlA2.json?.officialAuth} official=${(rlA.json?.lines || []).filter((l) => l.official).length}`);
 
         // 5) 只有官方线的作品：全部线路都 401 → 502，文案写明「要求登录」且给出换备用线路的建议，不污染当前状态
         const st5 = await call(linCookie, 'POST', '/api/watch/control', { action: 'start', workId: 'w-offonly', episode: 1, episodeToken: 'tok-w-offonly-1' });
