@@ -4,6 +4,8 @@
  */
 import { q } from '../../db.js';
 import { hashPassword } from '../../auth.js';
+import { decryptSecret, encryptSecret } from '../../secretBox.js';
+import { lookupGeo } from '../../geo.js';
 import {
   guard,
   ok,
@@ -27,14 +29,36 @@ async function loadUser(id) {
 
 async function activeSessionsOf(userId) {
   const rows = await q.all(
-    'SELECT token, expires_at, remember, created_at, last_seen_at, ip, user_agent FROM sessions WHERE user_id = ? AND expires_at > ?',
+    'SELECT token, expires_at, remember, created_at, last_seen_at, ip, user_agent, geo FROM sessions WHERE user_id = ? AND expires_at > ?',
     userId,
     now(),
   );
+  // 历史上未记录归属地的会话：查看详情时补查一次并写回（失败不影响返回）
+  const missing = [...new Set(rows.filter((r) => r.ip && !r.geo).map((r) => r.ip))];
+  const geos = new Map();
+  if (missing.length) {
+    await Promise.all(
+      missing.slice(0, 6).map(async (ip) => {
+        try {
+          const geo = await lookupGeo(ip);
+          if (geo) {
+            geos.set(ip, geo);
+            await q.run(
+              "UPDATE sessions SET geo = ? WHERE user_id = ? AND ip = ? AND (geo = '' OR geo IS NULL)",
+              geo,
+              userId,
+              ip,
+            );
+          }
+        } catch {}
+      }),
+    );
+  }
   return rows.map((s) => ({
     id: sha256Hex(s.token).slice(0, 16),
     device: deviceOf(s.user_agent),
     ipMasked: maskIp(s.ip),
+    geo: s.geo || geos.get(s.ip) || '',
     createdAt: s.created_at ? Number(s.created_at) : null,
     lastSeenAt: s.last_seen_at ? Number(s.last_seen_at) : null,
     expiresAt: Number(s.expires_at),
@@ -44,10 +68,12 @@ async function activeSessionsOf(userId) {
 
 function userRowJson(row, room, stats) {
   const lastActive = Math.max(
+    Number(row.last_active_at || 0),
     Number(row.last_login_at || 0),
     Number(stats.sessLast || 0),
     Number(stats.progLast || 0),
     Number(stats.annLast || 0),
+    Number(stats.msgLast || 0),
   );
   return {
     id: row.id,
@@ -57,6 +83,8 @@ function userRowJson(row, room, stats) {
     status: row.status || 'active',
     createdAt: Number(row.created_at),
     lastLoginAt: row.last_login_at ? Number(row.last_login_at) : null,
+    lastLoginGeo: row.last_login_geo || '',
+    lastLoginIpMasked: row.last_login_ip ? maskIp(row.last_login_ip) : '',
     lastActiveAt: lastActive || null,
     disabledAt: row.disabled_at ? Number(row.disabled_at) : null,
     room: room
@@ -122,7 +150,8 @@ export function registerUserRoutes(app, { getIo } = {}) {
          (SELECT COUNT(*) FROM watch_messages w WHERE w.user_id = u.id) AS msg_count,
          (SELECT MAX(COALESCE(s.last_seen_at, s.created_at)) FROM sessions s WHERE s.user_id = u.id) AS sess_last,
          (SELECT MAX(p.updated_at) FROM progress p WHERE p.user_id = u.id) AS prog_last,
-         (SELECT MAX(a.updated_at) FROM annotations a WHERE a.user_id = u.id) AS ann_last
+         (SELECT MAX(a.updated_at) FROM annotations a WHERE a.user_id = u.id) AS ann_last,
+         (SELECT MAX(w.created_at) FROM watch_messages w WHERE w.user_id = u.id) AS msg_last
        FROM users u ${whereSql}
        ORDER BY u.created_at DESC LIMIT ? OFFSET ?`,
       ...params,
@@ -149,6 +178,7 @@ export function registerUserRoutes(app, { getIo } = {}) {
         sessLast: r.sess_last,
         progLast: r.prog_last,
         annLast: r.ann_last,
+        msgLast: r.msg_last,
       }),
     );
     const counts = await q.all('SELECT status, COUNT(*) AS c FROM users GROUP BY status');
@@ -180,7 +210,9 @@ export function registerUserRoutes(app, { getIo } = {}) {
          (SELECT COUNT(*) FROM watch_messages WHERE user_id = ?) AS msg_count,
          (SELECT MAX(updated_at) FROM progress WHERE user_id = ?) AS prog_last,
          (SELECT MAX(updated_at) FROM annotations WHERE user_id = ?) AS ann_last,
-         (SELECT MAX(COALESCE(last_seen_at, created_at)) FROM sessions WHERE user_id = ?) AS sess_last`,
+         (SELECT MAX(COALESCE(last_seen_at, created_at)) FROM sessions WHERE user_id = ?) AS sess_last,
+         (SELECT MAX(created_at) FROM watch_messages WHERE user_id = ?) AS msg_last`,
+      row.id,
       row.id,
       row.id,
       row.id,
@@ -192,12 +224,17 @@ export function registerUserRoutes(app, { getIo } = {}) {
     const user = userRowJson(row, room, stats);
     user.joinedRoomAt = room?.joined_at ? Number(room.joined_at) : null;
     user.stats.finished = Number(stats.finished_count || 0);
+    user.passwordAvailable = Boolean(row.password_enc);
 
     const canNotes = can(req.admin.role, 'user:notes');
     const canSessions = can(req.admin.role, 'user:logout');
     const canSeeAudit = canNotes || can(req.admin.role, 'audit:view');
     let sessions = null;
     if (canSessions) sessions = row.status && row.status !== 'active' ? [] : await activeSessionsOf(row.id);
+    // 老账号未记录 last_login_geo 时，用最近有效会话的地点兜底展示
+    if (!user.lastLoginGeo && sessions && sessions.length) {
+      user.lastLoginGeo = sessions.find((s) => s.geo)?.geo || '';
+    }
     let notes = null;
     if (canNotes) {
       notes = {
@@ -224,6 +261,44 @@ export function registerUserRoutes(app, { getIo } = {}) {
     }
     return ok(reply, { user, sessions, notes, recentAudits });
   });
+
+  /* ------------------------------ 查看用户登录密码 ------------------------------ */
+
+  app.post(
+    '/api/admin/users/:id/reveal-password',
+    { preHandler: guard('user:view_password', { stepUp: true }) },
+    async (req, reply) => {
+      const row = await loadUser(req.params.id);
+      if (!row) return fail(reply, 404, '用户不存在', 'NOT_FOUND');
+      if (!row.password_enc) {
+        return fail(
+          reply,
+          409,
+          '该账号暂无可查看的密码（创建于该功能上线前且尚未重新登录或重置密码）。用户下次登录或管理员重置密码后即可查看。',
+          'PASSWORD_UNAVAILABLE',
+        );
+      }
+      const password = await decryptSecret(row.password_enc);
+      if (password === null) {
+        return fail(
+          reply,
+          409,
+          '密码密文无法解密（加密密钥可能已更换），请重置密码后再查看。',
+          'PASSWORD_UNAVAILABLE',
+        );
+      }
+      await audit(req, {
+        module: 'user',
+        action: 'user.password_view',
+        resourceType: 'user',
+        resourceId: row.id,
+        summary: `查看用户 ${row.username}（${row.display_name}）的登录密码`,
+        after: { passwordViewed: true },
+        risk: 'high',
+      });
+      return ok(reply, { id: row.id, password });
+    },
+  );
 
   /* ------------------------------ 禁用 / 恢复 ------------------------------ */
 
@@ -346,7 +421,12 @@ export function registerUserRoutes(app, { getIo } = {}) {
     const r = requireReason(req.body);
     if (r.error) return fail(reply, 400, r.error, 'REASON_REQUIRED');
     const tempPassword = randomPassword(12);
-    await q.run('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(tempPassword), row.id);
+    await q.run(
+      'UPDATE users SET password_hash = ?, password_enc = ? WHERE id = ?',
+      hashPassword(tempPassword),
+      await encryptSecret(tempPassword),
+      row.id,
+    );
     const del = await q.run('DELETE FROM sessions WHERE user_id = ?', row.id);
     kickUserSockets(row.id);
     await audit(req, {

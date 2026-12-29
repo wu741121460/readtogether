@@ -22,7 +22,11 @@ import {
   cookieOptions,
   clearCookieOptions,
   requireUser,
+  markUserActive,
 } from './auth.js';
+import { requestClientIp, countryHintOf } from './ip.js';
+import { lookupGeo } from './geo.js';
+import { encryptSecret } from './secretBox.js';
 import { parseEpub } from './epubMeta.js';
 import { buildEpubFromText } from './txt2epub.js';
 import { registerWatch } from './watch.js';
@@ -36,11 +40,17 @@ await app.register(fastifyMultipart, { limits: { fileSize: 80 * 1024 * 1024, fil
 const now = () => Date.now();
 const newId = () => crypto.randomBytes(9).toString('base64url');
 
-/** 前台会话记录来源 IP / UA（后台会话列表展示用） */
+/** 前台会话记录来源 IP / UA（后台会话列表展示用；IP 统一走 Cloudflare/代理链解析） */
 function reqMeta(req) {
-  const h = req.headers['x-forwarded-for'];
-  const ip = String((Array.isArray(h) ? h[0] : h || req.ip || '').split(',')[0].trim()).replace(/^::ffff:/, '');
-  return { ip, ua: String(req.headers['user-agent'] || '') };
+  return { ip: requestClientIp(req), ua: String(req.headers['user-agent'] || '') };
+}
+
+async function reqGeo(req, ip) {
+  try {
+    return await lookupGeo(ip, countryHintOf(req));
+  } catch {
+    return '';
+  }
 }
 
 // 「一起看视频」总开关（管理后台可实时关闭）：关闭后前台接口直接返回 403 WATCH_DISABLED
@@ -168,18 +178,29 @@ app.post('/api/auth/register', async (req, reply) => {
   }
   const id = newId();
   const dn = String(displayName).trim() || uname;
+  const ts = now();
+  const { ip, ua } = reqMeta(req);
+  const geo = await reqGeo(req, ip);
+  const plain = String(password);
+  const enc = await encryptSecret(plain);
   await q.run(
-    'INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)',
+    `INSERT INTO users (id, username, display_name, password_hash, password_enc, created_at, last_login_at, last_active_at, last_login_ip, last_login_geo)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     id,
     uname,
     dn,
-    hashPassword(String(password)),
-    now(),
+    hashPassword(plain),
+    enc,
+    ts,
+    ts,
+    ts,
+    ip,
+    geo,
   );
   // 默认「保持登录」；显式传 remember:false 才只维持本次浏览器会话
   const keep = remember !== false;
-  const { ip, ua } = reqMeta(req);
-  const { token } = await createSession(id, { remember: keep, ip, ua });
+  const { token } = await createSession(id, { remember: keep, ip, ua, geo });
+  await markUserActive(id, ts, { force: true });
   reply.setCookie(COOKIE_NAME, token, cookieOptions(keep));
   pruneExpiredSessions();
   return { user: { id, username: uname, displayName: dn, avatarColor: toneFor(uname) } };
@@ -197,8 +218,33 @@ app.post('/api/auth/login', async (req, reply) => {
   // 默认「保持登录」（30 天持久 cookie）；显式传 remember:false 时只用浏览器会话 cookie（关浏览器即登出）
   const keep = remember !== false;
   const { ip, ua } = reqMeta(req);
-  await q.run('UPDATE users SET last_login_at = ? WHERE id = ?', now(), row.id);
-  const { token } = await createSession(row.id, { remember: keep, ip, ua });
+  const geo = await reqGeo(req, ip);
+  const ts = now();
+  // 老账号（可逆密文上线前创建）在下次成功登录时补齐密文，之后后台即可查看密码
+  const needBackfill = !row.password_enc;
+  const enc = needBackfill ? await encryptSecret(String(password)) : '';
+  if (needBackfill) {
+    await q.run(
+      'UPDATE users SET last_login_at = ?, last_login_ip = ?, last_login_geo = ?, last_active_at = ?, password_enc = ? WHERE id = ?',
+      ts,
+      ip,
+      geo,
+      ts,
+      enc,
+      row.id,
+    );
+  } else {
+    await q.run(
+      'UPDATE users SET last_login_at = ?, last_login_ip = ?, last_login_geo = ?, last_active_at = ? WHERE id = ?',
+      ts,
+      ip,
+      geo,
+      ts,
+      row.id,
+    );
+  }
+  await markUserActive(row.id, ts, { force: true });
+  const { token } = await createSession(row.id, { remember: keep, ip, ua, geo });
   reply.setCookie(COOKIE_NAME, token, cookieOptions(keep));
   pruneExpiredSessions();
   return { user: publicUser(row), remember: keep };
@@ -260,7 +306,12 @@ app.post('/api/me/password', async (req, reply) => {
   }
   if (String(newPassword).length < 6) return reply.code(400).send({ error: '新密码至少 6 位' });
   if (String(newPassword) === String(oldPassword)) return reply.code(400).send({ error: '新密码不能与原密码相同' });
-  await q.run('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(String(newPassword)), user.id);
+  await q.run(
+    'UPDATE users SET password_hash = ?, password_enc = ? WHERE id = ?',
+    hashPassword(String(newPassword)),
+    await encryptSecret(String(newPassword)),
+    user.id,
+  );
   // 其他设备上的旧会话全部失效，仅保留当前这一个
   const current = tokenFromCookie(req.headers.cookie);
   await q.run('DELETE FROM sessions WHERE user_id = ? AND token <> ?', user.id, current || '');
@@ -272,7 +323,18 @@ if (DEMO_MODE) {
     const row = await q.get('SELECT * FROM users WHERE username = ?', String(req.query.as || ''));
     if (!row) return reply.code(404).send({ error: 'demo user not found' });
     const { ip, ua } = reqMeta(req);
-    const { token } = await createSession(row.id, { remember: true, ip, ua });
+    const geo = await reqGeo(req, ip);
+    const ts = now();
+    await q.run(
+      'UPDATE users SET last_login_at = ?, last_login_ip = ?, last_login_geo = ?, last_active_at = ? WHERE id = ?',
+      ts,
+      ip,
+      geo,
+      ts,
+      row.id,
+    );
+    await markUserActive(row.id, ts, { force: true });
+    const { token } = await createSession(row.id, { remember: true, ip, ua, geo });
     reply.setCookie(COOKIE_NAME, token, cookieOptions(true));
     return reply.redirect(String(req.query.next || '/'));
   });
@@ -924,6 +986,12 @@ async function leaveRoom(socket, roomId) {
 
 io.on('connection', (socket) => {
   const user = socket.data.user;
+
+  // 实时连接上的任何事件（翻页同步、聊天、一起看播放状态等）都视为活跃；markUserActive 内部按 30 秒节流
+  markUserActive(user.id).catch(() => {});
+  socket.onAny(() => {
+    markUserActive(user.id).catch(() => {});
+  });
 
   // 一连上就订阅自己所在的书房，书架 /「我的」页面即可实时看到谁在线
   (async () => {

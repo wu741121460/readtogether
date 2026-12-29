@@ -52,13 +52,13 @@ export function sessionTtl(remember) {
  * remember=true（默认，「保持登录」勾选）：服务端 30 天有效 + 持久化 cookie；
  * remember=false：cookie 为浏览器会话级（关闭浏览器即失效），服务端最多保留 12 小时。
  */
-export async function createSession(userId, { remember = true, ip = '', ua = '' } = {}) {
+export async function createSession(userId, { remember = true, ip = '', ua = '', geo = '' } = {}) {
   const token = crypto.randomBytes(32).toString('hex');
   const rem = remember ? 1 : 0;
   const nowMs = Date.now();
   const expiresAt = nowMs + sessionTtl(Boolean(rem));
   await q.run(
-    'INSERT INTO sessions (token, user_id, expires_at, remember, created_at, last_seen_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO sessions (token, user_id, expires_at, remember, created_at, last_seen_at, ip, user_agent, geo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     token,
     userId,
     expiresAt,
@@ -67,8 +67,52 @@ export async function createSession(userId, { remember = true, ip = '', ua = '' 
     nowMs,
     String(ip || '').slice(0, 80),
     String(ua || '').slice(0, 300),
+    String(geo || '').slice(0, 120),
   );
   return { token, expiresAt, remember: Boolean(rem) };
+}
+
+/* ------------------------------ 用户最近活跃 ------------------------------ */
+
+const ACTIVITY_TZ = 8 * 3600 * 1000; // 「活跃日」按北京时间自然日归档（与工作台趋势一致）
+const ACTIVITY_TOUCH_RAW = Number(process.env.ACTIVITY_TOUCH_MS);
+const ACTIVITY_TOUCH_MS =
+  Number.isFinite(ACTIVITY_TOUCH_RAW) && ACTIVITY_TOUCH_RAW >= 0 ? ACTIVITY_TOUCH_RAW : 30_000;
+const activeTouched = new Map(); // userId -> 上次写库时间（避免每个请求都写库）
+
+/**
+ * 记录用户最近活跃：users.last_active_at（毫秒）+ user_activity_days（按北京自然日）。
+ * 进程内做节流（默认同一用户 30 秒最多写一次）；登录/注册/重置等关键节点可传 force。
+ */
+export async function markUserActive(userId, ts = Date.now(), { force = false } = {}) {
+  if (!userId) return;
+  const t = Number(ts) || Date.now();
+  const last = activeTouched.get(userId) || 0;
+  if (!force && t - last < ACTIVITY_TOUCH_MS) return;
+  activeTouched.set(userId, t);
+  if (activeTouched.size > 5000) {
+    for (const [k, v] of activeTouched) if (t - v > 10 * 60_000) activeTouched.delete(k);
+  }
+  const day = Math.floor((t + ACTIVITY_TZ) / 86400000);
+  try {
+    await q.run(
+      'UPDATE users SET last_active_at = CASE WHEN last_active_at IS NULL OR last_active_at < ? THEN ? ELSE last_active_at END WHERE id = ?',
+      t,
+      t,
+      userId,
+    );
+    await q.run(
+      `INSERT INTO user_activity_days (user_id, day, last_at) VALUES (?, ?, ?)
+       ON CONFLICT(user_id, day) DO UPDATE SET last_at = CASE
+         WHEN user_activity_days.last_at < excluded.last_at THEN excluded.last_at
+         ELSE user_activity_days.last_at END`,
+      userId,
+      day,
+      t,
+    );
+  } catch {
+    // 活跃统计失败不能影响业务请求
+  }
 }
 
 function toUser(row) {
@@ -106,7 +150,9 @@ export async function readSession(cookieHeader) {
 }
 
 export async function userFromCookie(cookieHeader) {
-  return (await readSession(cookieHeader)).user;
+  const { user } = await readSession(cookieHeader);
+  if (user) await markUserActive(user.id);
+  return user;
 }
 
 /** cookie 属性：只有「保持登录」才写 Max-Age（持久化）；未勾选则随浏览器关闭失效 */
@@ -168,5 +214,6 @@ export async function requireUser(req, reply) {
   try {
     await touchSession(token, session, reply);
   } catch {}
+  await markUserActive(user.id);
   return user;
 }

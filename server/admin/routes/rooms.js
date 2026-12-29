@@ -105,8 +105,10 @@ export function registerRoomRoutes(app, { getIo } = {}) {
     if (!r) return fail(reply, 404, '书房不存在', 'NOT_FOUND');
     const members = await q.all(
       `SELECT m.user_id, m.joined_at, u.username, u.display_name, u.avatar_color, u.status AS user_status,
+         u.last_active_at AS active_last,
          (SELECT MAX(COALESCE(s.last_seen_at, s.created_at)) FROM sessions s WHERE s.user_id = m.user_id) AS sess_last,
-         (SELECT MAX(p.updated_at) FROM progress p WHERE p.user_id = m.user_id) AS prog_last
+         (SELECT MAX(p.updated_at) FROM progress p WHERE p.user_id = m.user_id) AS prog_last,
+         (SELECT MAX(w.created_at) FROM watch_messages w WHERE w.user_id = m.user_id) AS msg_last
        FROM room_members m JOIN users u ON u.id = m.user_id
        WHERE m.room_id = ? ORDER BY m.joined_at ASC`,
       r.id,
@@ -160,7 +162,13 @@ export function registerRoomRoutes(app, { getIo } = {}) {
         joinedAt: Number(m.joined_at),
         userStatus: m.user_status || 'active',
         lastActiveAt:
-          Math.max(Number(m.sess_last || 0), Number(m.prog_last || 0), Number(m.joined_at)) || null,
+          Math.max(
+            Number(m.active_last || 0),
+            Number(m.sess_last || 0),
+            Number(m.prog_last || 0),
+            Number(m.msg_last || 0),
+            Number(m.joined_at),
+          ) || null,
       })),
       books: books.map((b) => ({
         id: b.id,

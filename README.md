@@ -31,7 +31,7 @@ readtogether/
 │  ├─ e2e.mjs              无头 Edge 端到端验证 + 手机视口截图
 │  ├─ e2e-watch.mjs        一起看视频双账号端到端验证（真实源站冒烟：同步播放 / 换线 / 切集 / 聊天弹幕 / 搜索 / 窄屏）
 │  ├─ watch-qa.mjs         一起看视频自动化 QA 回归（本地源站替身 + 接口/状态机 + 双端无头浏览器）
-│  ├─ admin-qa.mjs         管理后台 P0 自动化验证（隔离 SQLite + 本地源站替身，覆盖认证/安全/RBAC/业务联动/审计，527 项断言）
+│  ├─ admin-qa.mjs         管理后台 P0 自动化验证（隔离 SQLite + 本地源站替身，覆盖认证/安全/RBAC/业务联动/审计/活跃时间/IP 归属地/密码查看/书籍下载，572 项断言）
 │  ├─ qa-mock-kanju.mjs    QA 用本地源站替身（/v1/* 协议与可 Range 的 /media/* 视频，支持慢解析 / 失效线路 / 解析故障注入）
 │  └─ fixtures/qa-sample.mp4  QA 样例视频（52s，可 Range 播放）
 ├─ docs/
@@ -111,7 +111,7 @@ node scripts/watch-qa.mjs      # 需先 npm run build；约 2.5 分钟
 node scripts/admin-qa.mjs      # 需先 npm run build；约 15 秒，产出 screenshots/admin-qa-results.json
 ```
 
-脚本自包含：启动本地源站替身（可注入解析故障）+ 隔离 SQLite 临时库与独立端口服务进程，不触碰 `data/`。共 **A–K 11 组 / 527 项断言**：后台 SPA 与未登录拦截、初始超管引导；TOTP 登录 / 首次绑定 / 恢复码 / 并发会话上限；CSRF（`x-admin-request` + 同源 Origin）与二次验证（step-up 15 分钟、按会话隔离）；管理员账号管理与「最后超管」保护；RBAC 五角色权限矩阵与越权审计；用户禁用/恢复/踢出/重置密码/备注与前台联动（含旧会话 403 `ACCOUNT_DISABLED`、禁用后实时断开 Socket）；书房改名/重置邀请码/解散/恢复与前台联动；书籍下架/恢复/回收站/永久删除与前台联动；一起看运维（匿名会话续期/重建、单集测速与限流、缓存清理、三个功能开关与前台 `features.watch` 联动）；审计查询/只追加保护/CSV 导出（含 BOM 与敏感信息脱敏）；登录失败锁定（15 分钟）与 IP 限流（10 分钟 20 次 → 429）。
+脚本自包含：启动本地源站替身（可注入解析故障）+ 隔离 SQLite 临时库与独立端口服务进程，不触碰 `data/`。共 **A–L 12 组 / 572 项断言**：后台 SPA 与未登录拦截、初始超管引导；TOTP 登录 / 首次绑定 / 恢复码 / 并发会话上限；CSRF（`x-admin-request` + 同源 Origin）与二次验证（step-up 15 分钟、按会话隔离）；管理员账号管理与「最后超管」保护；RBAC 五角色权限矩阵与越权审计；用户禁用/恢复/踢出/重置密码/备注与前台联动（含旧会话 403 `ACCOUNT_DISABLED`、禁用后实时断开 Socket）；书房改名/重置邀请码/解散/恢复与前台联动；书籍下架/恢复/回收站/永久删除与前台联动；一起看运维（匿名会话续期/重建、单集测速与限流、缓存清理、三个功能开关与前台 `features.watch` 联动）；审计查询/只追加保护/CSV 导出（含 BOM 与敏感信息脱敏）；登录失败锁定（15 分钟）与 IP 限流（10 分钟 20 次 → 429）；**L 组（2026-12-29 修复项）**：注册/登录即写最近登录与最近活跃、`/api/me` 与 Socket 实时事件刷新活跃并写入每日活跃表（工作台 7 日趋势数据源）；`cf-connecting-ip` 优先与 XFF 链从右向左跳过内网代理的真实 IP 解析、管理员登录日志与前台会话记录并展示登录地点；用户详情可经二次验证查看登录密码（重置/改密后同步、历史账号登录后自动补录密文、无密文返回 `PASSWORD_UNAVAILABLE`、查看写高危审计且不含明文）；书籍文件下载（内容校验、UTF-8 中文文件名、`book.download` 审计、权限校验）。
 
 ### 管理后台（P0）· 入口、安全与范围
 
@@ -121,7 +121,11 @@ node scripts/admin-qa.mjs      # 需先 npm run build；约 15 秒，产出 scre
 - **防护**：写请求必须带 `x-admin-request: 1` 且 Origin 同源（否则 403 `CSRF`，且不会注销会话）；密码连续失败 5 次锁定账号 15 分钟（423 `LOCKED`）；同一 IP 10 分钟内 20 次失败后统一 429 `RATE_LIMITED`；高危操作（开关切换、永久删除、解散书房、重置密码、管理员管理等）额外要求二次验证（403 `STEP_UP_REQUIRED`），二次验证有效期 15 分钟、按会话隔离。
 - **RBAC 五角色**：`super_admin`（强制 MFA，全部权限，最后一名超管不可降级/停用）、`ops_admin`、`moderator`、`support`、`auditor`（只读 + 导出）；越权返回 403 `FORBIDDEN` 并写入 `access.denied` 审计。
 - **审计**：仅追加（`DELETE/PATCH /api/admin/audit-logs/:id` → 405 `IMMUTABLE_LOG`），记录操作人快照、前后值、原因、脱敏 IP 与设备；密码 / TOTP 密钥 / 恢复码 / 临时密码不落日志（敏感字段标记 `[已脱敏]`）；支持按模块/结果/风险/关键词筛选与 CSV 导出（需二次验证）。
-- **业务范围（软删除可恢复）**：用户（禁用/恢复、强制下线、单会话踢出、重置密码一次性 12 位临时密码、备注与标签）；书房（改名、重置邀请码、解散/恢复，确认书房名 + 合规原因）；书籍（下架/恢复/回收站/永久删除，永久删除需确认书名且清理存储文件）；一起看（匿名会话查看/续期/重建、单集手动测速（12 次/分钟限流）、清理片源缓存、`watch.enabled / watch.official / watch.auto_probe` 三开关即时生效并同步清理相关缓存）。
+- **业务范围（软删除可恢复）**：用户（禁用/恢复、强制下线、单会话踢出、重置密码一次性 12 位临时密码、备注与标签、查看登录密码）；书房（改名、重置邀请码、解散/恢复，确认书房名 + 合规原因）；书籍（下架/恢复/回收站/永久删除，永久删除需确认书名且清理存储文件；下载书籍文件）；一起看（匿名会话查看/续期/重建、单集手动测速（12 次/分钟限流）、清理片源缓存、`watch.enabled / watch.official / watch.auto_probe` 三开关即时生效并同步清理相关缓存）。
+- **活跃时间与登录时间**：`users.last_login_at / last_login_ip / last_login_geo / last_active_at` 与 `sessions.geo / admin_login_logs.geo`；注册、登录、演示登录均记录最近登录；任意已认证 HTTP 请求、书籍文件/封面请求与 Socket.IO 事件（按 30 秒进程内节流）刷新最近活跃，并写入 `user_activity_days`（北京自然日）供工作台 7 日趋势统计；旧数据在启动时用历史会话时间回填基线。会话列表与用户详情展示「最近登录地点 / 会话地点」。
+- **IP 获取**：共享 `server/ip.js`（线上经 Cloudflare → Altare 代理）：优先 `cf-connecting-ip`（Cloudflare 覆盖写入，防伪造），其次 `true-client-ip / x-client-ip`，再对 `x-forwarded-for` 从右向左跳过内网/回环/CGNAT 代理取首个公网地址，最后回退 `x-real-ip` 与 TCP 对端。归属地由 `server/geo.js` 查询（`ip-api.com` 中文优先、`ipwho.is` 回退；内存 + `ip_geo_cache` 两级缓存，失败不影响登录，`cf-ipcountry` 国家名兜底；`GEO_LOOKUP=0` 可关闭外网查询）。
+- **查看用户密码（可逆密文，请注意风险）**：`users.password_enc` 保存 AES-256-GCM 密文（`v1:` 前缀），密钥来自环境变量 `PASSWORD_ENC_KEY`（未设置时首次使用随机生成并保存于 `app_settings.security.password_enc_key`）。注册、改密、管理员重置密码均同步写入；创建于该功能上线前的账号无密文，需用户下次成功登录（自动补录）或重置密码后才可查看，否则返回 `PASSWORD_UNAVAILABLE`。查看接口 `POST /api/admin/users/:id/reveal-password` 需要 `user:view_password` 权限（`super_admin`、`ops_admin`）且二次验证，写入 `user.password_view` 高危审计（不含明文）；详情/列表不返回明文或密文。由于密文可逆且密钥与业务库同在，此功能降低了密码存储安全性，仅为满足运营查看需求，请严格限制数据库与 `app_settings` 访问权限。
+- **书籍下载**：`GET /api/admin/books/:id/download`（需 `book:download`：`super_admin`、`ops_admin`、`moderator`）返回 `attachment` 文件流，UTF-8 中文文件名（`filename*=UTF-8''...`），不缓存、`nosniff`，并写入 `book.download` 审计；后台书籍列表、书籍详情与书房详情均提供下载按钮。
 - **前台联动**：`/api/me` 返回 `features.watch`，关闭时 `/api/watch/*` 统一 403 `WATCH_DISABLED`，娱乐天地入口变为「维护中」占位卡；用户禁用后旧会话访问返回 403 `ACCOUNT_DISABLED`、禁用期间已建立的实时连接被断开，重新登录返回 403；已被恢复前保留的旧会话在恢复时统一清理，不会复活；书房解散后成员 `/api/rooms/current` 不再返回书房，书籍与文件接口 404，邀请码预览/加入失效；书籍下架/移入回收站后前台不可读。
 - **P0 未包含（后续阶段）**：通知公告、数据导出/批量操作、审计归档与告警推送、管理员操作回滚、管理后台多语言/主题切换、细粒度字段级权限、TOTP 密钥在线轮换（目前仅重置 MFA 后重新绑定）。
 
@@ -211,7 +215,7 @@ users(含 avatar_color) / sessions(含 remember 列：1=保持登录 / 0=仅本�
 - 数据：托管 Postgres（`DATABASE_URL`）+ U3 对象存储桶（`S3_ENDPOINT` / `S3_REGION` / `S3_BUCKET` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`）；书籍与封面存 U3，下载由后端代理并支持 Range（PDF 分段加载）。`COOKIE_SECURE=1`（HTTPS Cookie）。不开启 `DEMO_MODE`，演示快速登录在线上关闭。
 - 双模：`server/db.js` 设置 `DATABASE_URL` 时走 Postgres，否则回退 `node:sqlite`；`server/storage.js` 设置 `S3_BUCKET` 时走 S3/U3，否则回退本地 `data/uploads`。本地开发与端到端测试无需任何云端配置；`DATABASE_URL` 中的 `sslmode` 由 `db.js` 归一为显式 TLS 配置（托管库为自签证书）。
 - 注意：`server/index.js` 监听 0.0.0.0 且依赖 `process.env.PORT`；密钥仅存本地 `.deploy/altare.env`（不入库、不提交）。
-- 管理后台：`npm run build` 会同时产出 `dist-admin/`（已被 `.gitignore` 忽略，由平台构建生成）；线上需设置 `ADMIN_BOOTSTRAP_USER` / `ADMIN_BOOTSTRAP_PASSWORD`（≥12 位）并在首次启动后立即保存日志或 `data/admin-bootstrap.txt` 中的初始密码；生产 HTTPS 环境设置 `COOKIE_SECURE=1`；`/admin/` 初始访问需自行控制传播范围（已带 `noindex` 与指纹资源缓存）。
+- 管理后台：`npm run build` 会同时产出 `dist-admin/`（已被 `.gitignore` 忽略，由平台构建生成）；线上需设置 `ADMIN_BOOTSTRAP_USER` / `ADMIN_BOOTSTRAP_PASSWORD`（≥12 位）并在首次启动后立即保存日志或 `data/admin-bootstrap.txt` 中的初始密码；生产 HTTPS 环境设置 `COOKIE_SECURE=1`；`/admin/` 初始访问需自行控制传播范围（已带 `noindex` 与指纹资源缓存）。可选环境变量：`PASSWORD_ENC_KEY`（用户密码可逆密文主密钥，不设置则自动生成并存于数据库 `app_settings`）、`GEO_LOOKUP=0`（关闭 IP 归属地外网查询）。线上经 Cloudflare 访问时，真实客户端 IP 取自 `cf-connecting-ip`；若更换代理/CDN 请确认 `server/ip.js` 的优先级仍能取到真实 IP。
 
 ## 后续版本（预留扩展口）
 

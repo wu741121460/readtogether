@@ -184,6 +184,7 @@ export function registerAuditRoutes(app) {
       createdAt: Number(r.created_at),
       username: r.username,
       ipMasked: maskIp(r.ip),
+      geo: r.geo || '',
       device: deviceOf(r.user_agent),
       success: Boolean(Number(r.success)),
       reason: r.reason || '',

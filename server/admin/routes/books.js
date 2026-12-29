@@ -40,6 +40,15 @@ function snap(b) {
   return { title: b.title, status: b.status || 'active', roomId: b.room_id, size: Number(b.size || 0) };
 }
 
+function contentDisposition(fileName) {
+  const asciiFallback = String(fileName || 'book').replace(/[^A-Za-z0-9._-]/g, '_') || 'book';
+  const encoded = encodeURIComponent(String(fileName || 'book')).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+
 export function registerBookRoutes(app) {
   app.get('/api/admin/books', { preHandler: guard('book:list') }, async (req, reply) => {
     const { page, size, offset } = parsePaging(req.query, 20, 50);
@@ -111,6 +120,45 @@ export function registerBookRoutes(app) {
       reply.code(206);
       reply.header('Content-Range', file.contentRange);
     }
+    if (file.contentLength != null) reply.header('Content-Length', String(file.contentLength));
+    return reply.send(file.stream);
+  });
+
+  /* ------------------------------ 下载书籍文件 ------------------------------ */
+
+  app.get('/api/admin/books/:id/download', { preHandler: guard('book:download') }, async (req, reply) => {
+    const b = await loadBook(req.params.id);
+    if (!b) return fail(reply, 404, '书籍不存在', 'NOT_FOUND');
+    if (!b.file_name) return fail(reply, 404, '该书籍没有可下载的文件', 'FILE_MISSING');
+    let file = null;
+    try {
+      file = await openFile('books', b.file_name);
+    } catch {
+      file = null;
+    }
+    if (!file || file.status === 416) return fail(reply, 404, '书籍文件已丢失或存储不可用', 'FILE_MISSING');
+    const ext = b.format === 'pdf' ? 'pdf' : 'epub';
+    const safeTitle = String(b.title || 'book').replace(/[\r\n\\/:*?"<>|]+/g, '_').trim().slice(0, 80) || 'book';
+    await audit(req, {
+      module: 'book',
+      action: 'book.download',
+      resourceType: 'book',
+      resourceId: b.id,
+      summary: `下载书籍《${b.title}》文件（书房：${b.room_name || '未知'}，状态：${b.status || 'active'}）`,
+      before: {
+        title: b.title,
+        fileName: b.file_name,
+        size: Number(b.size || 0),
+        status: b.status || 'active',
+        roomId: b.room_id,
+      },
+      risk: 'medium',
+    });
+    reply
+      .header('Content-Type', ext === 'pdf' ? 'application/pdf' : 'application/epub+zip')
+      .header('Content-Disposition', contentDisposition(`${safeTitle}.${ext}`))
+      .header('Cache-Control', 'no-store')
+      .header('X-Content-Type-Options', 'nosniff');
     if (file.contentLength != null) reply.header('Content-Length', String(file.contentLength));
     return reply.send(file.stream);
   });

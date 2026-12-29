@@ -47,28 +47,41 @@ export async function adminApi<T = any>(
   return json.data as T;
 }
 
-/** 下载审计 CSV（GET，直接取二进制流；失败时解析 JSON 错误信封） */
-export async function downloadAuditCsv(query: string): Promise<number> {
+function parseDispositionName(disp: string): string {
+  // 优先 RFC 5987 的 filename*=UTF-8''...（支持中文书名）
+  const star = /filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;]+)/i.exec(disp);
+  if (star) {
+    try {
+      return decodeURIComponent(star[1].trim().replace(/^"|"$/g, ''));
+    } catch {}
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(disp);
+  return plain ? plain[1].trim() : '';
+}
+
+/** 下载后台二进制文件（GET，带 Cookie；失败时解析 JSON 错误信封并触发统一错误） */
+export async function downloadAdminFile(
+  path: string,
+  fallbackName = 'download',
+): Promise<{ bytes: number; name: string }> {
   let res: Response;
   try {
-    res = await fetch(`/api/admin/audit-logs/export${query ? `?${query}` : ''}`, {
-      credentials: 'same-origin',
-      cache: 'no-store',
-    });
+    res = await fetch(path, { credentials: 'same-origin', cache: 'no-store' });
   } catch {
-    throw new AdminError('网络异常，导出失败', 0, 'NETWORK');
+    throw new AdminError('网络异常，下载失败', 0, 'NETWORK');
   }
   if (!res.ok) {
     let json: any = null;
     try {
       json = await res.json();
     } catch {}
-    throw new AdminError(json?.error || `导出失败（HTTP ${res.status}）`, res.status, json?.code || '');
+    if (res.status === 401 && ['NO_SESSION', 'SESSION_EXPIRED', 'ACCOUNT_DISABLED'].includes(json?.code)) {
+      window.dispatchEvent(new Event('admin:unauthorized'));
+    }
+    throw new AdminError(json?.error || `下载失败（HTTP ${res.status}）`, res.status, json?.code || '', json);
   }
   const blob = await res.blob();
-  const disp = res.headers.get('Content-Disposition') || '';
-  const m = disp.match(/filename="?([^";]+)"?/);
-  const name = m ? m[1] : `audit-logs-${Date.now()}.csv`;
+  const name = parseDispositionName(res.headers.get('Content-Disposition') || '') || fallbackName;
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -77,7 +90,21 @@ export async function downloadAuditCsv(query: string): Promise<number> {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
-  return blob.size;
+  return { bytes: blob.size, name };
+}
+
+/** 下载审计 CSV（GET，直接取二进制流；失败时解析 JSON 错误信封） */
+export async function downloadAuditCsv(query: string): Promise<number> {
+  const res = await downloadAdminFile(
+    `/api/admin/audit-logs/export${query ? `?${query}` : ''}`,
+    `audit-logs-${Date.now()}.csv`,
+  );
+  return res.bytes;
+}
+
+/** 下载书房书籍文件（后台） */
+export async function downloadBookFile(id: string, fallbackName = `book-${id}.epub`) {
+  return downloadAdminFile(`/api/admin/books/${encodeURIComponent(id)}/download`, fallbackName);
 }
 
 /* ------------------------------ 通用格式化 ------------------------------ */

@@ -11,6 +11,7 @@ export const PERMISSIONS = {
   'user:disable': { label: '禁用 / 恢复用户', group: '用户管理' },
   'user:logout': { label: '强制下线 / 踢出会话', group: '用户管理' },
   'user:reset_password': { label: '重置用户密码', group: '用户管理' },
+  'user:view_password': { label: '查看用户登录密码', group: '用户管理' },
   'user:notes': { label: '查看与编辑管理员备注', group: '用户管理' },
 
   'room:list': { label: '查看书房列表', group: '书房管理' },
@@ -22,6 +23,7 @@ export const PERMISSIONS = {
 
   'book:list': { label: '查看书籍列表', group: '内容管理' },
   'book:view': { label: '查看书籍详情与封面', group: '内容管理' },
+  'book:download': { label: '下载书籍文件', group: '内容管理' },
   'book:hide': { label: '下架书籍', group: '内容管理' },
   'book:restore': { label: '恢复书籍', group: '内容管理' },
   'book:remove': { label: '移入回收站', group: '内容管理' },
@@ -53,9 +55,9 @@ export const ROLES = {
     mfaRequired: false,
     permissions: [
       'dashboard:view',
-      'user:list', 'user:view', 'user:disable', 'user:logout', 'user:reset_password', 'user:notes',
+      'user:list', 'user:view', 'user:disable', 'user:logout', 'user:reset_password', 'user:view_password', 'user:notes',
       'room:list', 'room:view', 'room:update', 'room:reset_invite', 'room:dissolve', 'room:restore',
-      'book:list', 'book:view', 'book:hide', 'book:restore', 'book:remove',
+      'book:list', 'book:view', 'book:download', 'book:hide', 'book:restore', 'book:remove',
       'watch:view', 'watch:probe', 'watch:session', 'watch:cache_clear',
       'audit:view',
     ],
@@ -68,7 +70,7 @@ export const ROLES = {
       'dashboard:view',
       'user:list', 'user:view',
       'room:list', 'room:view',
-      'book:list', 'book:view', 'book:hide', 'book:restore',
+      'book:list', 'book:view', 'book:download', 'book:hide', 'book:restore',
     ],
   },
   support: {

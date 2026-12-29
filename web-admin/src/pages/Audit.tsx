@@ -422,6 +422,7 @@ export function AuditPage() {
                   <th>动态口令</th>
                   <th>说明</th>
                   <th>IP（脱敏）</th>
+                  <th>登录地点</th>
                   <th>设备</th>
                 </tr>
               </thead>
@@ -452,6 +453,7 @@ export function AuditPage() {
                       {l.reason || '—'}
                     </td>
                     <td className="ip">{l.ipMasked}</td>
+                    <td className="data-cell">{l.geo || '—'}</td>
                     <td className="data-cell">{l.device}</td>
                   </tr>
                 ))}

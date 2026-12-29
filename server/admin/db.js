@@ -87,6 +87,18 @@ CREATE TABLE IF NOT EXISTS app_settings (
   updated_by TEXT NOT NULL DEFAULT '',
   updated_at BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_activity_days (
+  user_id TEXT NOT NULL,
+  day INTEGER NOT NULL,
+  last_at BIGINT NOT NULL,
+  PRIMARY KEY (user_id, day)
+);
+CREATE INDEX IF NOT EXISTS idx_user_activity_day ON user_activity_days(day);
+CREATE TABLE IF NOT EXISTS ip_geo_cache (
+  ip TEXT PRIMARY KEY,
+  geo TEXT NOT NULL DEFAULT '',
+  updated_at BIGINT NOT NULL
+);
 `);
 
   // 既有业务表扩展（后台处置状态；旧数据默认正常）
@@ -95,6 +107,10 @@ CREATE TABLE IF NOT EXISTS app_settings (
   await q.ensureColumn('users', 'disabled_reason', "disabled_reason TEXT NOT NULL DEFAULT ''");
   await q.ensureColumn('users', 'disabled_by', "disabled_by TEXT NOT NULL DEFAULT ''");
   await q.ensureColumn('users', 'last_login_at', 'last_login_at BIGINT');
+  await q.ensureColumn('users', 'last_active_at', 'last_active_at BIGINT');
+  await q.ensureColumn('users', 'last_login_ip', "last_login_ip TEXT NOT NULL DEFAULT ''");
+  await q.ensureColumn('users', 'last_login_geo', "last_login_geo TEXT NOT NULL DEFAULT ''");
+  await q.ensureColumn('users', 'password_enc', "password_enc TEXT NOT NULL DEFAULT ''");
   await q.ensureColumn('users', 'admin_note', "admin_note TEXT NOT NULL DEFAULT ''");
   await q.ensureColumn('users', 'admin_tags', "admin_tags TEXT NOT NULL DEFAULT '[]'");
 
@@ -113,6 +129,24 @@ CREATE TABLE IF NOT EXISTS app_settings (
   await q.ensureColumn('sessions', 'last_seen_at', 'last_seen_at BIGINT');
   await q.ensureColumn('sessions', 'ip', "ip TEXT NOT NULL DEFAULT ''");
   await q.ensureColumn('sessions', 'user_agent', "user_agent TEXT NOT NULL DEFAULT ''");
+  await q.ensureColumn('sessions', 'geo', "geo TEXT NOT NULL DEFAULT ''");
+
+  await q.ensureColumn('admin_login_logs', 'geo', "geo TEXT NOT NULL DEFAULT ''");
+  await q.ensureColumn('admin_sessions', 'geo', "geo TEXT NOT NULL DEFAULT ''");
+
+  // 旧数据回填：此前未记录 last_login_at / last_active_at 的账号，用历史会话时间补出基线
+  try {
+    await q.run(
+      `UPDATE users SET last_login_at = (
+         SELECT MAX(s.created_at) FROM sessions s WHERE s.user_id = users.id AND s.created_at IS NOT NULL
+       ) WHERE last_login_at IS NULL`,
+    );
+    await q.run(
+      `UPDATE users SET last_active_at = (
+         SELECT MAX(COALESCE(s.last_seen_at, s.created_at)) FROM sessions s WHERE s.user_id = users.id
+       ) WHERE last_active_at IS NULL`,
+    );
+  } catch {}
 }
 
 export async function loadSettings() {

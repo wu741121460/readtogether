@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { adminApi, avatarColorOf, fmtAgo, fmtBytes, fmtTime, initialOf } from '../api';
+import { adminApi, avatarColorOf, downloadBookFile, fmtAgo, fmtBytes, fmtTime, initialOf } from '../api';
 import { ActionModal, Drawer, Empty, Loading, Pager, Pill, useAdmin } from '../components';
 import { Icon } from '../icons';
 
@@ -260,6 +260,20 @@ function RoomDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
   const [data, setData] = useState<any>(null);
   const [err, setErr] = useState('');
   const [action, setAction] = useState<null | 'rename' | 'invite' | 'dissolve' | 'restore'>(null);
+  const [downloadingId, setDownloadingId] = useState('');
+
+  const downloadBook = async (b: any) => {
+    if (downloadingId) return;
+    setDownloadingId(b.id);
+    try {
+      const out = await downloadBookFile(b.id, `${b.title}.${b.format === 'pdf' ? 'pdf' : 'epub'}`);
+      toast(`已下载《${b.title}》（${fmtBytes(out.bytes)}）`);
+    } catch (e: any) {
+      toast(e?.message || '下载失败', 'err');
+    } finally {
+      setDownloadingId('');
+    }
+  };
 
   const load = useCallback(async () => {
     try {
@@ -417,6 +431,16 @@ function RoomDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
                     {b.sourceFormat === 'txt' ? 'TXT' : String(b.format || '').toUpperCase()}
                   </span>
                   {b.status === 'active' ? <Pill tone="ok">正常</Pill> : b.status === 'hidden' ? <Pill tone="warn">已下架</Pill> : <Pill tone="bad">回收站</Pill>}
+                  {can('book:download') && (
+                    <button
+                      type="button"
+                      className="btn xs"
+                      disabled={downloadingId === b.id}
+                      onClick={() => downloadBook(b)}
+                    >
+                      {downloadingId === b.id ? '下载中…' : '下载'}
+                    </button>
+                  )}
                 </div>
               ))}
             </div>

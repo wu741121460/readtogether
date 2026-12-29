@@ -173,6 +173,9 @@ export function UsersPage() {
                     </td>
                     <td className="t-time">
                       <b>{fmtAgo(u.lastActiveAt)}</b>
+                      {u.lastLoginGeo && (
+                        <span style={{ display: 'block', fontSize: 11, color: 'var(--faint)', marginTop: 2 }}>{u.lastLoginGeo}</span>
+                      )}
                     </td>
                     <td>{u.status === 'disabled' ? <Pill tone="bad">已禁用</Pill> : <Pill tone="ok">正常</Pill>}</td>
                     <td style={{ textAlign: 'right' }}>
@@ -214,6 +217,8 @@ function UserDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
   const [err, setErr] = useState('');
   const [action, setAction] = useState<any>(null);
   const [secret, setSecret] = useState<{ title: string; value: string; notice?: string } | null>(null);
+  const [revealOpen, setRevealOpen] = useState(false);
+  const [revealed, setRevealed] = useState<{ title: string; value: string; notice?: string } | null>(null);
 
   const [note, setNote] = useState('');
   const [tags, setTags] = useState<string[]>([]);
@@ -289,7 +294,27 @@ function UserDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
   ];
 
   let modal: any = null;
-  if (action?.kind === 'disable') {
+  if (revealOpen) {
+    modal = {
+      title: `查看用户 ${u.username} 的登录密码`,
+      desc: '出于安全考虑，查看明文密码需要二次验证，且每次查看都会写入一条高危审计日志（user.password_view）。',
+      warning: '请仅用于协助用户排查登录问题，切勿截图或外传；查看后建议提醒用户设置强密码。',
+      needStepUp: true,
+      submitLabel: '验证并查看',
+      onSubmit: async () => {
+        const r = await adminApi(`/api/admin/users/${encodeURIComponent(id)}/reveal-password`, {
+          method: 'POST',
+          body: {},
+        });
+        setRevealed({
+          title: '用户当前登录密码',
+          value: r.password,
+          notice: '本次查看已写入审计日志；若这是初始/临时密码，建议提醒用户登录后尽快修改。',
+        });
+        load();
+      },
+    };
+  } else if (action?.kind === 'disable') {
     modal = {
       title: `禁用用户 ${u.username}`,
       desc: '禁用后该用户立即被强制下线，无法登录、继续阅读或观看；全部数据保留，可随时恢复。',
@@ -456,14 +481,47 @@ function UserDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
             </div>
             <div className="kv">
               <span>最近登录</span>
-              <b>{fmtTime(u.lastLoginAt)}</b>
+              <b>
+                {fmtTime(u.lastLoginAt)}
+                {u.lastLoginGeo ? ` · ${u.lastLoginGeo}` : ''}
+              </b>
             </div>
             <div className="kv">
               <span>最近活跃</span>
               <b>{fmtTime(u.lastActiveAt)}（{fmtAgo(u.lastActiveAt)}）</b>
             </div>
+            {u.lastLoginIpMasked && (
+              <div className="kv">
+                <span>最近登录 IP</span>
+                <b className="mono">{u.lastLoginIpMasked}</b>
+              </div>
+            )}
           </div>
         </div>
+
+        {can('user:view_password') && (
+          <div className="sec">
+            <div className="sec-label">登录密码</div>
+            <div className="pwd-box">
+              <div className="pwd-main">
+                <b className="mono">{u.passwordAvailable ? '••••••••••••' : '暂不可查看'}</b>
+                <span>
+                  {u.passwordAvailable
+                    ? '密码以可逆密文保存，查看需要二次验证并写入审计日志。'
+                    : '该账号创建于可查看功能上线前且尚未重新登录/重置密码；用户下次登录或重置密码后即可查看。'}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={!u.passwordAvailable}
+                onClick={() => setRevealOpen(true)}
+              >
+                查看密码
+              </button>
+            </div>
+          </div>
+        )}
 
         {sessions !== null && (
           <div className="sec">
@@ -485,7 +543,8 @@ function UserDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
                         {s.remember ? '' : ' · 临时会话'}
                       </b>
                       <span>
-                        IP {s.ipMasked} · 最近活动 {fmtAgo(s.lastSeenAt || s.createdAt)} · 到期 {fmtTime(s.expiresAt)}
+                        IP {s.ipMasked}
+                        {s.geo ? `（${s.geo}）` : ''} · 最近活动 {fmtAgo(s.lastSeenAt || s.createdAt)} · 到期 {fmtTime(s.expiresAt)}
                       </span>
                     </div>
                     {can('user:logout') && (
@@ -562,7 +621,7 @@ function UserDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
         )}
       </div>
 
-      {modal && <ActionModal {...modal} onClose={() => setAction(null)} />}
+      {modal && <ActionModal {...modal} onClose={() => (revealOpen ? setRevealOpen(false) : setAction(null))} />}
       {secret && (
         <SecretModal
           title={secret.title}
@@ -571,6 +630,16 @@ function UserDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
           warning="该密码仅本次显示，关闭后无法再次查看；不会写入审计日志。"
           notice={secret.notice}
           onClose={() => setSecret(null)}
+        />
+      )}
+      {revealed && (
+        <SecretModal
+          title={revealed.title}
+          desc={`用户 ${u.username}（${u.displayName}）`}
+          items={[{ label: '当前登录密码', value: revealed.value }]}
+          warning="本次查看已写入高危审计日志（user.password_view）；请勿截图或外传。"
+          notice={revealed.notice}
+          onClose={() => setRevealed(null)}
         />
       )}
     </Drawer>

@@ -103,6 +103,8 @@ async function startServer() {
       KANJU_ORIGIN: mock.url,
       ADMIN_BOOTSTRAP_USER: 'admin',
       ADMIN_BOOTSTRAP_PASSWORD: ADMIN_PW,
+      ACTIVITY_TOUCH_MS: '200',
+      GEO_LOOKUP: '0',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -1303,6 +1305,192 @@ await group('J', '审计查询、只追加保护与 CSV 导出（二次验证）
   const auditAll = await call(admin, 'GET', '/api/admin/audit-logs?pageSize=100');
   check('J', '审计响应不含明文密码或 TOTP 密钥', !secrets.some((s) => auditAll.text.includes(s)) && !/mfa_secret|password_hash/.test(auditAll.text));
   check('J', '敏感字段在 before/after 中被标注为已脱敏', auditDump.includes('[已脱敏]') || auditDump.includes('passwordReset'), '未发现脱敏标记（可能未记录敏感键）');
+});
+
+/* ------------------------------ L 登录活跃/IP 地点/密码查看/书籍下载 ------------------------------ */
+
+await group('L', '活跃与登录时间、IP 归属地、用户密码查看与书籍下载', async () => {
+  const hashPwLikeApp = (pw) => {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(pw, salt, 64).toString('hex');
+    return `${salt}:${hash}`;
+  };
+  const admin = await superWithStepUp();
+
+  // 1) 注册：带 Cloudflare 头（cf-connecting-ip / cf-ipcountry）与故意伪造的 XFF
+  const cfIp = '203.0.113.9';
+  const jar = makeJar();
+  const uname = 'qa_geo';
+  const reg = await call(
+    jar,
+    'POST',
+    '/api/auth/register',
+    { username: uname, password: FRONT_PW, displayName: 'QA 地点', remember: true },
+    { headers: { 'cf-connecting-ip': cfIp, 'cf-ipcountry': 'CN', 'x-forwarded-for': '6.6.6.6, 10.0.0.1' } },
+  );
+  eq('L', '带 Cloudflare 头的注册成功', reg.status, 200);
+  const uid = reg.data?.user?.id;
+  const uRow = dbGet('SELECT * FROM users WHERE id = ?', uid);
+  check('L', '注册即记录最近登录时间（此前注册不写 last_login_at）', Number(uRow.last_login_at) > 0 && Number(uRow.last_active_at) > 0, JSON.stringify({ login: uRow.last_login_at, active: uRow.last_active_at }));
+  eq('L', '登录 IP 优先取 cf-connecting-ip（忽略伪造 XFF）', uRow.last_login_ip, cfIp);
+  check('L', '登录地点记录国家提示「中国」', String(uRow.last_login_geo).includes('中国'), uRow.last_login_geo);
+  const sRow = dbGet('SELECT * FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1', uid);
+  check('L', '会话表记录真实 IP、登录地点与最近活动时间', sRow.ip === cfIp && String(sRow.geo).includes('中国') && Boolean(sRow.last_seen_at) && Boolean(sRow.created_at), JSON.stringify({ ip: sRow.ip, geo: sRow.geo }));
+  check('L', '注册即保存可逆密码密文（v1 AES-GCM，非明文）', String(uRow.password_enc).startsWith('v1:') && !String(uRow.password_enc).includes(FRONT_PW));
+
+  // 2) 访问 /api/me 刷新最近活跃（ACTIVITY_TOUCH_MS=200）
+  await sleep(280);
+  dbRun('UPDATE users SET last_active_at = 1000 WHERE id = ?', uid);
+  const me = await call(jar, 'GET', '/api/me');
+  eq('L', '访问 /api/me 返回 200', me.status, 200);
+  const afterMe = Number(dbGet('SELECT last_active_at FROM users WHERE id = ?', uid).last_active_at);
+  check('L', '/api/me 访问刷新 users.last_active_at', afterMe > Date.now() - 5000, String(afterMe));
+  const dayRow = dbGet('SELECT * FROM user_activity_days WHERE user_id = ? ORDER BY day DESC LIMIT 1', uid);
+  check('L', '活跃日表写入当天记录（工作台趋势数据源）', Boolean(dayRow) && Number(dayRow.last_at) > 0);
+  const dash = await call(admin, 'GET', '/api/admin/dashboard');
+  check('L', '工作台今日活跃用户计入最近活跃账号', Number(dash.data?.data?.kpis?.activeUsersToday) >= 1, String(dash.data?.data?.kpis?.activeUsersToday));
+  check('L', '工作台 7 日趋势最后一天活跃用户 ≥ 1', Number(dash.data?.data?.trend?.[6]?.activeUsers) >= 1, JSON.stringify(dash.data?.data?.trend?.[6]));
+
+  // 3) XFF 链解析：从右向左跳过内网代理；重新登录刷新 last_login_at / last_login_ip
+  await sleep(280);
+  dbRun('UPDATE users SET last_login_at = 1000, last_login_ip = \'\' WHERE id = ?', uid);
+  const jar2 = makeJar();
+  const login2 = await call(
+    jar2,
+    'POST',
+    '/api/auth/login',
+    { username: uname, password: FRONT_PW, remember: true },
+    { headers: { 'x-forwarded-for': '1.1.1.1, 203.0.113.7, 10.0.0.8', 'cf-ipcountry': 'CN' } },
+  );
+  eq('L', '仅带 XFF 链的登录成功', login2.status, 200);
+  const u2 = dbGet('SELECT * FROM users WHERE id = ?', uid);
+  eq('L', 'XFF 链取最右侧公网地址（203.0.113.7，跳过 10.0.0.8）', u2.last_login_ip, '203.0.113.7');
+  check('L', '再次登录刷新最近登录时间', Number(u2.last_login_at) > 1000 && Number(u2.last_login_at) > Date.now() - 5000, String(u2.last_login_at));
+  const s2 = dbGet('SELECT * FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1', uid);
+  eq('L', '新会话记录解析后的真实 IP', s2.ip, '203.0.113.7');
+
+  // 4) 管理员登录日志：失败登录带 CF 头 → 真实 IP/地点落库，接口返回 geo
+  const failLog = await call(
+    null,
+    'POST',
+    '/api/admin/auth/login',
+    { username: 'ghost_geo', password: 'WrongPassword#2026' },
+    { csrf: false, headers: { 'cf-connecting-ip': '203.0.113.20', 'cf-ipcountry': 'US', 'x-forwarded-for': '9.9.9.9' } },
+  );
+  eq('L', '管理员失败登录返回 401', failLog.status, 401);
+  const alog = dbGet("SELECT * FROM admin_login_logs WHERE username = 'ghost_geo' ORDER BY created_at DESC LIMIT 1");
+  check('L', '管理员登录日志记录 cf-connecting-ip 与登录地点', alog?.ip === '203.0.113.20' && String(alog?.geo).includes('美国'), JSON.stringify({ ip: alog?.ip, geo: alog?.geo }));
+  const ll = await call(admin, 'GET', '/api/admin/login-logs?q=ghost_geo');
+  const llRow = (ll.data?.data?.logs || [])[0];
+  check('L', '登录日志接口返回脱敏 IP 与 geo 字段', Boolean(llRow) && String(llRow.ipMasked).includes('*') && String(llRow.geo).includes('美国'), JSON.stringify({ ipMasked: llRow?.ipMasked, geo: llRow?.geo }));
+
+  // 5) 用户详情：最近登录地点、会话地点
+  const detail = await call(admin, 'GET', `/api/admin/users/${uid}`);
+  check('L', '用户详情返回 lastLoginGeo / lastLoginIpMasked', String(detail.data?.data?.user?.lastLoginGeo).includes('中国') && String(detail.data?.data?.user?.lastLoginIpMasked).includes('*'), JSON.stringify({ geo: detail.data?.data?.user?.lastLoginGeo, ip: detail.data?.data?.user?.lastLoginIpMasked }));
+  const geoLabel = '中国 广东省 深圳市';
+  dbRun('UPDATE sessions SET geo = ? WHERE user_id = ?', geoLabel, uid);
+  const detail2 = await call(admin, 'GET', `/api/admin/users/${uid}`);
+  check('L', '会话明细返回登录地点 geo', (detail2.data?.data?.sessions || []).some((s) => s.geo === geoLabel), JSON.stringify((detail2.data?.data?.sessions || []).map((s) => s.geo)));
+
+  // 6) Socket.IO 实时事件刷新最近活跃
+  try {
+    const { io: ioClient } = await import('socket.io-client');
+    await sleep(280);
+    const sock = ioClient(BASE, {
+      transports: ['websocket'],
+      reconnection: false,
+      extraHeaders: { cookie: jar.header() },
+    });
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('socket connect timeout')), 4000);
+      sock.on('connect', () => {
+        clearTimeout(t);
+        resolve();
+      });
+      sock.on('connect_error', (e) => {
+        clearTimeout(t);
+        reject(e);
+      });
+    });
+    await sleep(300);
+    dbRun('UPDATE users SET last_active_at = 2000 WHERE id = ?', uid);
+    sock.emit('room:join');
+    await sleep(350);
+    const afterSock = Number(dbGet('SELECT last_active_at FROM users WHERE id = ?', uid).last_active_at);
+    check('L', 'Socket 实时事件刷新 last_active_at', afterSock > 2000 && afterSock > Date.now() - 5000, String(afterSock));
+    sock.close();
+  } catch (e) {
+    check('L', 'Socket 实时事件刷新 last_active_at', false, String(e?.message || e));
+  }
+
+  // 7) 密码查看：权限、二次验证、审计、重置/改密/登录补录后均可查看
+  const { jar: modJar } = await loginPlain('qa_mod', STAFF_PW);
+  const modReveal = await call(modJar, 'POST', `/api/admin/users/${uid}/reveal-password`, {});
+  eq('L', 'moderator 无 user:view_password → 403 FORBIDDEN', `${modReveal.status}|${modReveal.data?.code}`, '403|FORBIDDEN');
+  const noStep = await freshSuper();
+  const noStepReveal = await call(noStep, 'POST', `/api/admin/users/${uid}/reveal-password`, {});
+  eq('L', '未二次验证查看密码 → 403 STEP_UP_REQUIRED', `${noStepReveal.status}|${noStepReveal.data?.code}`, '403|STEP_UP_REQUIRED');
+  const rev = await call(admin, 'POST', `/api/admin/users/${uid}/reveal-password`, {});
+  eq('L', '超管二次验证后可查看用户密码', rev.status, 200);
+  eq('L', '查看到的密码与注册密码一致', rev.data?.data?.password, FRONT_PW);
+  const pvAudit = dbGet("SELECT * FROM admin_audit_logs WHERE action = 'user.password_view' AND resource_id = ? ORDER BY created_at DESC LIMIT 1", uid);
+  check('L', '查看密码写入高危审计且不包含明文', Boolean(pvAudit) && pvAudit.risk_level === 'high' && !JSON.stringify(pvAudit).includes(FRONT_PW));
+  const revDetail = await call(admin, 'GET', `/api/admin/users/${uid}`);
+  check('L', '用户详情标记 passwordAvailable=true 且响应不含密文/哈希', revDetail.data?.data?.user?.passwordAvailable === true && !revDetail.text.includes('password_enc') && !revDetail.text.includes('password_hash') && !revDetail.text.includes(String(uRow.password_enc).slice(0, 24)));
+
+  // 重置密码 → 可查看新临时密码；用户自行改密 → 可查看新密码
+  const reset = await call(admin, 'POST', `/api/admin/users/${uid}/reset-password`, { reason: 'QA 验证重置后密码可查看' });
+  eq('L', '重置用户密码成功', reset.status, 200);
+  const tempPw2 = reset.data?.data?.tempPassword || '';
+  const revReset = await call(admin, 'POST', `/api/admin/users/${uid}/reveal-password`, {});
+  eq('L', '重置后查看到的密码为新临时密码', revReset.data?.data?.password, tempPw2);
+  const jTemp = await loginFront(uname, tempPw2);
+  eq('L', '新临时密码可登录', jTemp.status, 200);
+  const newPw = 'QaGeoNew#2026x';
+  const chg = await call(jTemp, 'POST', '/api/me/password', { oldPassword: tempPw2, newPassword: newPw });
+  eq('L', '用户自行修改密码成功', chg.status, 200);
+  const revNew = await call(admin, 'POST', `/api/admin/users/${uid}/reveal-password`, {});
+  eq('L', '用户改密后可查看到最新密码', revNew.data?.data?.password, newPw);
+
+  // 老账号（无密文）：先不可查看，登录后自动补录密文即可查看
+  const legacyId = 'u_legacy_qa';
+  dbRun(
+    'INSERT INTO users (id, username, display_name, avatar_color, password_hash, created_at) VALUES (?,?,?,?,?,?)',
+    legacyId,
+    'qa_legacy',
+    'QA 旧账号',
+    '',
+    hashPwLikeApp('LegacyPass#2026'),
+    Date.now(),
+  );
+  const legacyBefore = await call(admin, 'POST', `/api/admin/users/${legacyId}/reveal-password`, {});
+  eq('L', '历史账号无密文时查看 → 409 PASSWORD_UNAVAILABLE', `${legacyBefore.status}|${legacyBefore.data?.code}`, '409|PASSWORD_UNAVAILABLE');
+  await loginFront('qa_legacy', 'LegacyPass#2026');
+  const legacyAfter = await call(admin, 'POST', `/api/admin/users/${legacyId}/reveal-password`, {});
+  eq('L', '历史账号登录一次后补录密文并可查看', legacyAfter.data?.data?.password, 'LegacyPass#2026');
+  check('L', '查看不存在的用户密码 → 404', (await call(admin, 'POST', '/api/admin/users/u_missing/reveal-password', {})).status === 404);
+
+  // 8) 书籍下载：内容、文件名、审计、权限
+  const mePerm = (await call(admin, 'GET', '/api/admin/auth/me')).data?.data?.admin?.permissions || [];
+  check('L', '超管权限包含新增的 user:view_password / book:download', ['user:view_password', 'book:download'].every((perm) => mePerm.includes(perm)), JSON.stringify(mePerm.filter((p) => p.includes('password') || p.includes('download'))));
+
+  const dl = await call(admin, 'GET', '/api/admin/books/b_active/download', undefined, { binary: true });
+  eq('L', '超管下载书籍文件返回 200', dl.status, 200);
+  check('L', '下载 Content-Type 为 application/epub+zip', String(dl.headers.get('content-type')).includes('application/epub+zip'), dl.headers.get('content-type'));
+  const cd = String(dl.headers.get('content-disposition') || '');
+  let cdName = '';
+  try {
+    cdName = decodeURIComponent(cd.split("filename*=UTF-8''")[1] || '');
+  } catch {}
+  check('L', '下载为 attachment 且带 UTF-8 中文书名', cd.startsWith('attachment;') && cd.includes("filename*=UTF-8''") && cdName === '测试之书·在架.epub', cd);
+  check('L', '下载内容与存储的书籍文件一致', Buffer.isBuffer(dl.data) && dl.data.toString('utf8') === 'PK\x03\x04QA-EPUB-1', String(dl.data?.length));
+  eq('L', '下载响应 nosniff 且不缓存', `${dl.headers.get('x-content-type-options')}|${dl.headers.get('cache-control')}`, 'nosniff|no-store');
+  const dlAudit = dbGet("SELECT * FROM admin_audit_logs WHERE action = 'book.download' AND resource_id = 'b_active' ORDER BY created_at DESC LIMIT 1");
+  check('L', '下载写入 book.download 审计', Boolean(dlAudit) && String(dlAudit.summary).includes('测试之书·在架'));
+  eq('L', '下载不存在的书籍 → 404', (await call(admin, 'GET', '/api/admin/books/b_nope/download')).status, 404);
+  const { jar: supJar } = await loginPlain('qa_sup', STAFF_PW);
+  eq('L', 'support 无 book:download 权限 → 403', `${(await call(supJar, 'GET', '/api/admin/books/b_active/download')).status}|${(await call(supJar, 'GET', '/api/admin/books/b_active/download')).data?.code}`, '403|FORBIDDEN');
+  eq('L', '未登录下载书籍 → 401', (await call(null, 'GET', '/api/admin/books/b_active/download')).status, 401);
 });
 
 /* ------------------------------ K 登录限流（IP 维度，放最后） ------------------------------ */

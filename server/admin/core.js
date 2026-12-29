@@ -6,6 +6,8 @@ import crypto from 'node:crypto';
 import { q } from '../db.js';
 import { verifyPassword } from '../auth.js';
 import { ROLES, ROLE_KEYS, PERMISSIONS, can, permissionsOf, roleLabel } from './rbac.js';
+import { requestClientIp, countryHintOf } from '../ip.js';
+import { lookupGeo } from '../geo.js';
 
 export const ADMIN_COOKIE = 'rt_admin';
 export const SESSION_ABS_MS = 8 * 3600 * 1000;
@@ -25,9 +27,8 @@ export function sha256Hex(s) {
 }
 
 export function clientIp(req) {
-  const h = req.headers['x-forwarded-for'];
-  const raw = (Array.isArray(h) ? h[0] : h || req.ip || '').split(',')[0].trim();
-  return raw.replace(/^::ffff:/, '').slice(0, 80);
+  // 统一走共享解析：优先 Cloudflare 的真实客户端 IP 头，再从右向左剥离代理链
+  return requestClientIp(req).slice(0, 80);
 }
 
 export function maskIp(ip) {
@@ -296,18 +297,24 @@ export async function audit(req, fields = {}) {
 
 export async function logAdminLogin({ req, username = '', adminId = '', success = false, reason = '', mfaUsed = false }) {
   try {
+    const ip = clientIp(req);
+    let geo = '';
+    try {
+      geo = await lookupGeo(ip, countryHintOf(req));
+    } catch {}
     await q.run(
-      `INSERT INTO admin_login_logs (id, created_at, username, admin_id, ip, user_agent, success, reason, mfa_used)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO admin_login_logs (id, created_at, username, admin_id, ip, user_agent, success, reason, mfa_used, geo)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       `alog_${crypto.randomBytes(9).toString('hex')}`,
       now(),
       String(username || '').slice(0, 40),
       adminId || '',
-      clientIp(req),
+      ip,
       userAgentOf(req),
       success ? 1 : 0,
       String(reason || '').slice(0, 120),
       mfaUsed ? 1 : 0,
+      String(geo || '').slice(0, 120),
     );
   } catch (err) {
     console.error('[admin:login-log] 写入失败:', err?.message || err);

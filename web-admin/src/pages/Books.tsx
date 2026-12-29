@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { adminApi, fmtAgo, fmtBytes, fmtTime, initialOf } from '../api';
+import { adminApi, downloadBookFile, fmtAgo, fmtBytes, fmtTime, initialOf } from '../api';
 import { ActionModal, Empty, Loading, Modal, Pager, Pill, useAdmin } from '../components';
 import { Icon } from '../icons';
 
@@ -48,7 +48,21 @@ export function BooksPage() {
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
   const [detailId, setDetailId] = useState('');
+  const [downloadingId, setDownloadingId] = useState('');
   const [action, setAction] = useState<{ kind: 'hide' | 'remove' | 'restore' | 'purge'; book: any } | null>(null);
+
+  const download = async (b: any) => {
+    if (downloadingId) return;
+    setDownloadingId(b.id);
+    try {
+      const r = await downloadBookFile(b.id, `${b.title}.${b.format === 'pdf' ? 'pdf' : 'epub'}`);
+      toast(`已下载《${b.title}》（${fmtBytes(r.bytes)}）`);
+    } catch (e: any) {
+      toast(e?.message || '下载失败', 'err');
+    } finally {
+      setDownloadingId('');
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -351,6 +365,16 @@ export function BooksPage() {
                               永久删除
                             </button>
                           )}
+                          {can('book:download') && (
+                            <button
+                              type="button"
+                              className="btn sm"
+                              disabled={downloadingId === b.id}
+                              onClick={() => download(b)}
+                            >
+                              {downloadingId === b.id ? '下载中…' : '下载'}
+                            </button>
+                          )}
                           <button type="button" className="btn sm" onClick={() => setDetailId(b.id)}>
                             详情
                           </button>
@@ -373,8 +397,10 @@ export function BooksPage() {
 }
 
 function BookDetail({ id, onClose }: { id: string; onClose: () => void }) {
+  const { can, toast } = useAdmin();
   const [data, setData] = useState<any>(null);
   const [err, setErr] = useState('');
+  const [downloading, setDownloading] = useState(false);
   useEffect(() => {
     adminApi(`/api/admin/books/${encodeURIComponent(id)}`)
       .then((res) => setData(res))
@@ -382,15 +408,34 @@ function BookDetail({ id, onClose }: { id: string; onClose: () => void }) {
   }, [id]);
 
   const b = data?.book;
+  const download = async () => {
+    if (!b || downloading) return;
+    setDownloading(true);
+    try {
+      const r = await downloadBookFile(b.id, `${b.title}.${b.format === 'pdf' ? 'pdf' : 'epub'}`);
+      toast(`已下载《${b.title}》（${fmtBytes(r.bytes)}）`);
+    } catch (e: any) {
+      toast(e?.message || '下载失败', 'err');
+    } finally {
+      setDownloading(false);
+    }
+  };
   return (
     <Modal
       title="书籍详情"
       onClose={onClose}
       wide
       foot={
-        <button type="button" className="btn primary" onClick={onClose}>
-          关闭
-        </button>
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+          {can('book:download') && b && b.hasFile !== false && (
+            <button type="button" className="btn" onClick={download} disabled={downloading}>
+              {downloading ? '下载中…' : '下载书籍文件'}
+            </button>
+          )}
+          <button type="button" className="btn primary" onClick={onClose}>
+            关闭
+          </button>
+        </div>
       }
     >
       {!b ? (

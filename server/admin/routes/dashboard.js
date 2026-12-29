@@ -43,13 +43,16 @@ export function registerDashboardRoutes(app) {
     ]);
     const memberRows = await q.all(
       `SELECT m.user_id, m.room_id FROM room_members m JOIN rooms r ON r.id = m.room_id
-       WHERE r.status = 'active' AND m.user_id IN (
-         SELECT user_id FROM progress WHERE updated_at >= ?
-       )`,
-      weekStart,
+       WHERE r.status = 'active' ORDER BY m.joined_at ASC`,
     );
     const userRoom = new Map();
     for (const m of memberRows) if (!userRoom.has(m.user_id)) userRoom.set(m.user_id, m.room_id);
+    // 每日活跃用户的权威来源（每个用户每个北京自然日一条），修复「只有会话首尾两天被算作活跃」的问题
+    const actRows = await q.all(
+      'SELECT user_id, day FROM user_activity_days WHERE day >= ? AND day <= ?',
+      dayIndex(weekStart),
+      dayIndex(t),
+    );
 
     const slots = [];
     for (let i = 0; i < 7; i++) {
@@ -79,6 +82,12 @@ export function registerDashboardRoutes(app) {
         const slot = slotAt(ts);
         if (slot) slot.users.add(s.user_id);
       }
+    }
+    for (const a of actRows) {
+      const slot = slotAt(Number(a.day) * DAY - TZ);
+      if (!slot) continue;
+      slot.users.add(a.user_id);
+      if (userRoom.has(a.user_id)) slot.rooms.add(userRoom.get(a.user_id));
     }
     for (const w of watchRows) {
       const slot = slotAt(Number(w.updated_at));
